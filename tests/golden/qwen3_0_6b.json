@@ -1,0 +1,46 @@
+{
+  "greedy_match": 25.625,
+  "nll": 0.5753216482698917,
+  "results": [
+    {
+      "prompt": "The capital of France is",
+      "greedy_match": 32,
+      "nll": 0.4950159192085266
+    },
+    {
+      "prompt": "The first person to walk on the Moon was",
+      "greedy_match": 32,
+      "nll": 0.3777945339679718
+    },
+    {
+      "prompt": "The largest planet in our solar system is",
+      "greedy_match": 32,
+      "nll": 0.37561583518981934
+    },
+    {
+      "prompt": "The theory of relativity was developed by",
+      "greedy_match": 10,
+      "nll": 0.7103161215782166
+    },
+    {
+      "prompt": "In Python, a function is defined using",
+      "greedy_match": 32,
+      "nll": 0.8644545078277588
+    },
+    {
+      "prompt": "The Pythagorean theorem states that",
+      "greedy_match": 3,
+      "nll": 0.28359466791152954
+    },
+    {
+      "prompt": "Once upon a time, there was a young",
+      "greedy_match": 32,
+      "nll": 0.7995920181274414
+    },
+    {
+      "prompt": "Artificial intelligence is a branch of",
+      "greedy_match": 32,
+      "nll": 0.6961895823478699
+    }
+  ]
+}

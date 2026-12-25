@@ -10,6 +10,7 @@ from nanovllm.sampling_params import SamplingParams
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.model_runner import ModelRunner
+from nanovllm.engine.stats import StepRecord, RequestRecord
 
 
 class LLMEngine:
@@ -33,6 +34,9 @@ class LLMEngine:
         config.eos = self.tokenizer.eos_token_id
         self.scheduler = Scheduler(config)
         atexit.register(self.exit)
+        self.step_records = []
+        self.request_records = []
+        self.trace = None
 
     def exit(self):
         self.model_runner.call("exit")
@@ -47,11 +51,64 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
+        t0 = perf_counter()
+
         seqs, is_prefill = self.scheduler.schedule()
-        num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
+        num_tokens = (
+            sum(seq.num_scheduled_tokens for seq in seqs)
+            if is_prefill else -len(seqs)
+        )
+
+        t1 = perf_counter()
+
         token_ids = self.model_runner.call("run", seqs, is_prefill)
+
+        t2 = perf_counter()
+
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
-        outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
+        outputs = [
+            (seq.seq_id, seq.completion_token_ids)
+            for seq in seqs if seq.is_finished
+        ]
+
+        t3 = perf_counter()
+
+        finished = self.scheduler.finished
+        preempted = self.scheduler.preempted
+
+        for seq in finished:
+            self.request_records.append(
+                RequestRecord(
+                    seq_id=seq.seq_id,
+                    num_prompt_tokens=seq.num_prompt_tokens,
+                    num_completion_tokens=seq.num_completion_tokens,
+                    arrival_time=seq.arrival_time,
+                    token_times=seq.token_times.copy(),
+                    num_preemptions=seq.num_preemptions,
+                )
+            )
+
+        record = StepRecord(
+            is_prefill=is_prefill,
+            batch_size=len(seqs),
+            num_tokens=abs(num_tokens),
+            wall=t3 - t0,
+            cpu_schedule=t1 - t0,
+            cpu_postprocess=t3 - t2,
+            seq_ids=[seq.seq_id for seq in seqs],
+            finished=[seq.seq_id for seq in finished],
+            preempted=preempted.copy(),
+            **self.model_runner.last_timing,
+        )
+
+        self.step_records.append(record)
+
+        self.scheduler.finished.clear()
+        self.scheduler.preempted.clear()
+
+        if self.trace is not None:
+            self.trace(record)
+
         return outputs, num_tokens
 
     def is_finished(self):
