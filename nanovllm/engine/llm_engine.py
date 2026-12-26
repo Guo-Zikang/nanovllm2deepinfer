@@ -53,7 +53,15 @@ class LLMEngine:
     def step(self):
         t0 = perf_counter()
 
+        # 1. 调度请求，取出已经结束的请求
         seqs, is_prefill = self.scheduler.schedule()
+
+        finished = self.scheduler.finished
+        self.scheduler.finished = []
+
+        preempted = self.scheduler.preempted
+        self.scheduler.preempted = []
+
         num_tokens = (
             sum(seq.num_scheduled_tokens for seq in seqs)
             if is_prefill else -len(seqs)
@@ -61,22 +69,40 @@ class LLMEngine:
 
         t1 = perf_counter()
 
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
+        # 2. 只有存在计算任务时才执行模型
+        if seqs:
+            token_ids = self.model_runner.call("run", seqs, is_prefill)
 
-        t2 = perf_counter()
+            t2 = perf_counter()
 
-        self.scheduler.postprocess(seqs, token_ids, is_prefill)
-        outputs = [
-            (seq.seq_id, seq.completion_token_ids)
-            for seq in seqs if seq.is_finished
-        ]
+            self.scheduler.postprocess(seqs, token_ids, is_prefill)
 
-        t3 = perf_counter()
+            t3 = perf_counter()
 
-        finished = self.scheduler.finished
-        preempted = self.scheduler.preempted
+            record = StepRecord(
+                is_prefill=is_prefill,
+                batch_size=len(seqs),
+                num_tokens=abs(num_tokens),
+                wall=t3 - t0,
+                cpu_schedule=t1 - t0,
+                cpu_postprocess=t3 - t2,
+                seq_ids=[seq.seq_id for seq in seqs],
+                finished=[seq.seq_id for seq in seqs if seq.is_finished],
+                preempted=preempted,
+                **self.model_runner.last_timing,
+            )
+
+            self.step_records.append(record)
+
+            if self.trace is not None:
+                self.trace(record)
+
+        # 3. 统一释放 KV Cache，记录请求信息
+        outputs = []
 
         for seq in finished:
+            self.scheduler.block_manager.deallocate(seq)
+
             self.request_records.append(
                 RequestRecord(
                     seq_id=seq.seq_id,
@@ -85,29 +111,15 @@ class LLMEngine:
                     arrival_time=seq.arrival_time,
                     token_times=seq.token_times.copy(),
                     num_preemptions=seq.num_preemptions,
+                    finish_reason=seq.finish_reason,
                 )
             )
 
-        record = StepRecord(
-            is_prefill=is_prefill,
-            batch_size=len(seqs),
-            num_tokens=abs(num_tokens),
-            wall=t3 - t0,
-            cpu_schedule=t1 - t0,
-            cpu_postprocess=t3 - t2,
-            seq_ids=[seq.seq_id for seq in seqs],
-            finished=[seq.seq_id for seq in finished],
-            preempted=preempted.copy(),
-            **self.model_runner.last_timing,
-        )
-
-        self.step_records.append(record)
-
-        self.scheduler.finished.clear()
-        self.scheduler.preempted.clear()
-
-        if self.trace is not None:
-            self.trace(record)
+            outputs.append((
+                seq.seq_id,
+                seq.completion_token_ids,
+                seq.finish_reason,
+            ))
 
         return outputs, num_tokens
 
@@ -119,7 +131,7 @@ class LLMEngine:
         prompts: list[str] | list[list[int]],
         sampling_params: SamplingParams | list[SamplingParams],
         use_tqdm: bool = True,
-    ) -> list[str]:
+    ) -> list[dict]:
         pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(prompts)
@@ -138,10 +150,12 @@ class LLMEngine:
                 "Prefill": f"{int(prefill_throughput)}tok/s",
                 "Decode": f"{int(decode_throughput)}tok/s",
             })
-            for seq_id, token_ids in output:
-                outputs[seq_id] = token_ids
+            for seq_id, token_ids, finish_reason in output:
+                outputs[seq_id] = {
+                    "text": self.tokenizer.decode(token_ids),
+                    "token_ids": token_ids,
+                    "finish_reason": finish_reason,
+                }
                 pbar.update(1)
         pbar.close()
-        outputs = [outputs[seq_id] for seq_id in sorted(outputs.keys())]
-        outputs = [{"text": self.tokenizer.decode(token_ids), "token_ids": token_ids} for token_ids in outputs]
-        return outputs
+        return [outputs[seq_id] for seq_id in sorted(outputs)]

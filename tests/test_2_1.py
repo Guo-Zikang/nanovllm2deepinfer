@@ -1,0 +1,106 @@
+"""CPU-only request lifecycle tests. No CUDA or model weights required."""
+import sys
+import unittest
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+# Isolate imports so CPU tests do not initialize the CUDA model runner.
+package = ModuleType("nanovllm")
+package.__path__ = [str(Path(__file__).resolve().parents[1] / "nanovllm")]
+stubs = {name: MagicMock() for name in (
+    "nanovllm.config", "nanovllm.engine.model_runner", "torch",
+    "torch.multiprocessing", "transformers", "tqdm.auto", "xxhash", "numpy",
+)}
+with patch.dict(sys.modules, {"nanovllm": package, **stubs}):
+    for name in list(sys.modules):
+        if name.startswith("nanovllm.") and name not in stubs:
+            del sys.modules[name]
+    from nanovllm.engine.llm_engine import LLMEngine, Scheduler, SamplingParams
+
+
+class TestLifecycle(unittest.TestCase):
+    def setUp(self):
+        e = self.engine = object.__new__(LLMEngine)
+        e.scheduler = self.s = Scheduler(SimpleNamespace(
+            max_num_seqs=8, max_num_batched_tokens=2048, max_model_len=1536,
+            eos=0, kvcache_block_size=256, num_kvcache_blocks=4,
+        ))
+        self.b = self.s.block_manager
+        self.b.compute_hash = lambda ids, prefix=-1: hash((tuple(ids), prefix))
+        e.trace = None
+        e.step_records, e.request_records = [], []
+        e.model_runner = SimpleNamespace(
+            call=lambda op, seqs, prefill: [1] * len(seqs),
+            last_timing=dict.fromkeys(("cpu_prepare", "cpu_launch", "cpu_sample_wait",
+                                       "gpu_forward", "gpu_sample"), 0.0),
+        )
+
+    def add(self, n, limit=2, token=5):
+        self.engine.add_request([token] * n, SamplingParams(max_tokens=limit))
+        return self.s.waiting[-1]
+
+    def drain(self):
+        outputs = []
+        for _ in range(12):
+            if self.engine.is_finished():
+                break
+            outputs.extend(self.engine.step()[0])
+            free, used = set(self.b.free_block_ids), self.b.used_block_ids
+            self.assertFalse(free & used)
+            self.assertEqual(free | used, set(range(4)))
+        self.assertTrue(self.engine.is_finished())
+        self.assertEqual(len(self.b.free_block_ids), 4)
+        self.assertFalse(self.b.used_block_ids)
+        return outputs
+
+    def test_reject_and_continue(self):
+        for n in (1024, 1025, 1536):
+            self.add(n)
+        self.add(10)
+        self.assertEqual([r for _, _, r in self.drain()],
+                         ["prompt_length_exceeded"] * 3 + ["length"])
+
+    def test_later(self):
+        self.add(513)
+        q = self.add(257, token=6)
+        self.engine.step()
+        self.assertIn(q, self.s.waiting)
+        self.assertEqual(len(self.drain()), 2)
+
+    def test_abort_waiting(self):
+        q = self.add(10)
+        self.s.abort([q.seq_id])
+        self.assertEqual(self.drain(), [(q.seq_id, [], "abort")])
+        self.assertFalse(self.engine.step_records)
+
+    def test_abort_running(self):
+        q = self.add(300)
+        self.engine.step()
+        self.s.abort([q.seq_id])
+        self.assertEqual(self.drain(), [(q.seq_id, [1], "abort")])
+        self.assertEqual(len(self.engine.step_records), 1)
+
+    def test_abort_after_schedule(self):
+        q = self.add(10)
+        seqs, prefill = self.s.schedule()
+        self.s.abort([q.seq_id])
+        self.s.postprocess(seqs, [0], prefill)
+        self.assertEqual(self.drain(), [(q.seq_id, [], "abort")])
+
+    def test_model_limit(self):
+        self.s.max_model_len = 512
+        for limit in (1, 8):
+            q = self.add(511, limit)
+            self.assertEqual(self.drain(), [(q.seq_id, [1], "length")])
+
+    def test_eos_priority(self):
+        q = self.add(10, 1)
+        self.engine.model_runner.call = lambda *args: [0]
+        self.engine.step()
+        self.s.abort([q.seq_id])
+        self.assertEqual(self.drain(), [(q.seq_id, [0], "stop")])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -81,7 +81,11 @@ def summarize_steps(records: list) -> dict:
 
 
 def summarize_requests(records: list) -> dict:
-    ttfts = [r.ttft for r in records]
+    ttfts = [
+        r.ttft
+        for r in records
+        if r.token_times
+    ]
 
     tbts = [
         tbt

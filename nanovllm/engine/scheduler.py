@@ -2,7 +2,7 @@ from collections import deque
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
-from nanovllm.engine.block_manager import BlockManager
+from nanovllm.engine.block_manager import BlockManager, AllocStatus
 
 
 class Scheduler:
@@ -10,6 +10,7 @@ class Scheduler:
     def __init__(self, config: Config):
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
+        self.max_model_len = config.max_model_len
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
@@ -22,9 +23,29 @@ class Scheduler:
         return not self.waiting and not self.running
 
     def add(self, seq: Sequence):
+        if seq.num_prompt_tokens > self.max_model_len - 1:
+            seq.status = SequenceStatus.FINISHED_IGNORED
+
         self.waiting.append(seq)
 
+    def abort(self, seq_ids: list[int]):
+        seq_ids = set(seq_ids)
+
+        for queue in (self.waiting, self.running):
+            for seq in queue:
+                if seq.seq_id in seq_ids and not seq.is_finished:
+                    seq.status = SequenceStatus.FINISHED_ABORTED
+
     def schedule(self) -> tuple[list[Sequence], bool]:
+        # Remove finished sequences
+        for queue in (self.running, self.waiting):
+            for _ in range(len(queue)):
+                seq = queue.popleft()
+                if seq.is_finished:
+                    self.finished.append(seq)
+                else:
+                    queue.append(seq)
+
         scheduled_seqs = []
         num_batched_tokens = 0
 
@@ -35,9 +56,17 @@ class Scheduler:
             if remaining == 0:
                 break
             if not seq.block_table:
-                num_cached_blocks = self.block_manager.can_allocate(seq)
-                if num_cached_blocks == -1:
+                status, num_cached_blocks = self.block_manager.can_allocate(seq)
+
+                if status == AllocStatus.NEVER:
+                    seq.status = SequenceStatus.FINISHED_IGNORED
+                    self.waiting.popleft()
+                    self.finished.append(seq)
+                    continue
+
+                if status == AllocStatus.LATER:
                     break
+
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
@@ -55,6 +84,9 @@ class Scheduler:
 
         if scheduled_seqs:
             return scheduled_seqs, True
+
+        if not self.running:
+            return [], False
 
         # decode
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
@@ -84,14 +116,24 @@ class Scheduler:
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
         for seq, token_id in zip(seqs, token_ids):
+            # 跳过已经进入终态的请求
+            if seq.is_finished:
+                continue
+
             self.block_manager.hash_blocks(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
+
             if is_prefill and seq.num_cached_tokens < seq.num_tokens:
                 continue
+
             seq.append_token(token_id)
-            if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
-                seq.status = SequenceStatus.FINISHED
-                self.block_manager.deallocate(seq)
-                self.running.remove(seq)
-                self.finished.append(seq)
+
+            if not seq.ignore_eos and token_id == self.eos:
+                seq.status = SequenceStatus.FINISHED_STOPPED
+
+            elif (
+                seq.num_completion_tokens >= seq.max_tokens
+                or seq.num_tokens >= self.max_model_len
+            ):
+                seq.status = SequenceStatus.FINISHED_LENGTH_CAPPED

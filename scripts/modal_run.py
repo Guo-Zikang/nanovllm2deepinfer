@@ -30,7 +30,7 @@ import modal
 REPO = "/root/repo"
 MODELS = "/root/huggingface"
 OUT = "/root/out"
-GPU = os.environ.get("GPU", "L4")
+GPU = os.environ.get("GPU", "H100!")
 TIMEOUT_MIN = int(os.environ.get("TIMEOUT_MIN", "20"))
 
 image = (

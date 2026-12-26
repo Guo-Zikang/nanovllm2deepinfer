@@ -1,9 +1,14 @@
+from enum import Enum, auto
 from collections import deque
 import xxhash
 import numpy as np
 
 from nanovllm.engine.sequence import Sequence
 
+class AllocStatus(Enum):
+    OK = auto()
+    LATER = auto()
+    NEVER = auto()
 
 class Block:
 
@@ -55,22 +60,34 @@ class BlockManager:
         self.used_block_ids.remove(block_id)
         self.free_block_ids.append(block_id)
 
-    def can_allocate(self, seq: Sequence) -> int:
+    def can_allocate(self, seq: Sequence) -> tuple[AllocStatus, int]:
+        # 1. 判断是否超过系统总容量
+        if seq.num_blocks >= len(self.blocks):
+            return AllocStatus.NEVER, 0
+
+        # 2. 检查 Prefix Cache 命中情况
         h = -1
         num_cached_blocks = 0
         num_new_blocks = seq.num_blocks
+
         for i in range(seq.num_blocks - 1):
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h)
             block_id = self.hash_to_block_id.get(h, -1)
+
             if block_id == -1 or self.blocks[block_id].token_ids != token_ids:
                 break
+
             num_cached_blocks += 1
+
             if block_id in self.used_block_ids:
                 num_new_blocks -= 1
+
+        # 3. 判断当前空闲容量是否足够
         if len(self.free_block_ids) < num_new_blocks:
-            return -1
-        return num_cached_blocks
+            return AllocStatus.LATER, num_cached_blocks
+
+        return AllocStatus.OK, num_cached_blocks
 
     def allocate(self, seq: Sequence, num_cached_blocks: int):
         assert not seq.block_table

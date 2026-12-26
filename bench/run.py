@@ -52,7 +52,10 @@ def drive(
             continue
 
         with nvtx.range(f"step {tick}"):
-            engine.step()
+            _, num_tokens = engine.step()
+
+        if num_tokens == 0:
+            continue
 
         executed += 1
         tick += 1
