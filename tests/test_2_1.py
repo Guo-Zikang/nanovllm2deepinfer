@@ -16,6 +16,7 @@ with patch.dict(sys.modules, {"nanovllm": package, **stubs}):
     for name in list(sys.modules):
         if name.startswith("nanovllm.") and name not in stubs:
             del sys.modules[name]
+    from nanovllm.engine.sequence import Sequence
     from nanovllm.engine.llm_engine import LLMEngine, Scheduler, SamplingParams
 
 
@@ -24,7 +25,8 @@ class TestLifecycle(unittest.TestCase):
         e = self.engine = object.__new__(LLMEngine)
         e.scheduler = self.s = Scheduler(SimpleNamespace(
             max_num_seqs=8, max_num_batched_tokens=2048, max_model_len=1536,
-            eos=0, kvcache_block_size=256, num_kvcache_blocks=4,
+            eos=0, kvcache_block_size=256, num_kvcache_blocks=4, prefill_attempt_interval=1,
+            prefill_watermark=1.0,
         ))
         self.b = self.s.block_manager
         self.b.compute_hash = lambda ids, prefix=-1: hash((tuple(ids), prefix))

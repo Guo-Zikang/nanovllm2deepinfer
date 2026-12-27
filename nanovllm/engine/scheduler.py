@@ -18,6 +18,9 @@ class Scheduler:
         self.running: deque[Sequence] = deque()
         self.finished: list[Sequence] = []
         self.preempted: list[int] = []
+        self.prefill_attempt_interval = config.prefill_attempt_interval
+        self.prefill_watermark = config.prefill_watermark
+        self.decode_step = 0
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -36,6 +39,27 @@ class Scheduler:
                 if seq.seq_id in seq_ids and not seq.is_finished:
                     seq.status = SequenceStatus.FINISHED_ABORTED
 
+    def _want_prefill(self) -> bool:
+        # 没有等待中的请求
+        if not self.waiting:
+            return False
+
+        # 没有正在运行的请求，直接尝试 Prefill
+        if not self.running:
+            return True
+
+        # 尚未到达 Prefill 尝试点
+        if self.decode_step % self.prefill_attempt_interval != 0:
+            return False
+
+        # 检查 KV Cache 水位线
+        num_blocks = len(self.block_manager.blocks)
+        num_free_blocks = len(self.block_manager.free_block_ids)
+
+        kv_usage = 1 - num_free_blocks / num_blocks
+
+        return kv_usage <= self.prefill_watermark
+
     def schedule(self) -> tuple[list[Sequence], bool]:
         # Remove finished sequences
         for queue in (self.running, self.waiting):
@@ -50,11 +74,19 @@ class Scheduler:
         num_batched_tokens = 0
 
         # prefill
-        while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
+        want_prefill = self._want_prefill()
+
+        while (
+            self.waiting
+            and (want_prefill or self.waiting[0].block_table)
+            and len(scheduled_seqs) < self.max_num_seqs
+        ):
             seq = self.waiting[0]
+
             remaining = self.max_num_batched_tokens - num_batched_tokens
             if remaining == 0:
                 break
+
             if not seq.block_table:
                 status, num_cached_blocks = self.block_manager.can_allocate(seq)
 
@@ -68,23 +100,32 @@ class Scheduler:
                     break
 
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
+                self.block_manager.allocate(seq, num_cached_blocks)
+
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
-            if remaining < num_tokens and scheduled_seqs:  # only allow chunked prefill for the first seq
-                break
-            if not seq.block_table:
-                self.block_manager.allocate(seq, num_cached_blocks)
+
+            # 本步实际处理的 Token 数
             seq.num_scheduled_tokens = min(num_tokens, remaining)
             num_batched_tokens += seq.num_scheduled_tokens
-            if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
-                seq.status = SequenceStatus.RUNNING
-                self.waiting.popleft()
-                self.running.append(seq)
+
             scheduled_seqs.append(seq)
 
+            # Chunked Prefill：当前请求被切分，保留在 waiting 队首
+            if seq.num_scheduled_tokens < num_tokens:
+                break
+
+            # Prefill 完整完成
+            seq.status = SequenceStatus.RUNNING
+            self.waiting.popleft()
+            self.running.append(seq)
+
+        # Prefill 成功
         if scheduled_seqs:
+            self.decode_step = 0
             return scheduled_seqs, True
 
+        # 没有可执行的 Decode 请求
         if not self.running:
             return [], False
 
@@ -104,6 +145,9 @@ class Scheduler:
                 scheduled_seqs.append(seq)
         assert scheduled_seqs
         self.running.extendleft(reversed(scheduled_seqs))
+
+        self.decode_step += 1
+
         return scheduled_seqs, False
 
     def preempt(self, seq: Sequence):

@@ -128,6 +128,12 @@ def format_report(report: dict) -> str:
         f"Output tokens (completed): {q['num_output_tokens']}",
     ]
 
+    if "prefill_attempt_interval" in report:
+        lines.append(
+            f"Prefill interval: {report['prefill_attempt_interval']}  "
+            f"KV watermark: {report['prefill_watermark']:.1%}"
+        )
+
     if rate is not None:
         lines.append(f"Throughput: {rate:.2f} tok/s")
     else:
@@ -166,6 +172,21 @@ def format_report(report: dict) -> str:
                 f"p99={m['p99'] * 1000:8.2f} ms  "
                 f"max={m['max'] * 1000:8.2f} ms"
             )
+
+    for group, key in (("short", "tbt"), ("long", "ttft")):
+        stats = report.get("request_groups", {}).get(group)
+        if stats is None:
+            continue
+        m = stats[key]
+        lines.append(f"\n===== {group.upper()} PROMPTS ({stats['num_requests']}) =====")
+        if not m["count"]:
+            lines.append(f"{key.upper()}: N/A")
+            continue
+        values = "  ".join(
+            f"{field}={m[field] * 1000:.2f} ms"
+            for field in ("mean", "p50", "p99", "max")
+        )
+        lines.append(f"{key.upper()}  {values}")
 
     lines.append(f"Total preemptions: {report['preemptions']}")
     lines.append(

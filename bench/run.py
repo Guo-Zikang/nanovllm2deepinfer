@@ -97,6 +97,16 @@ def measure(engine: LLM, requests: list[Request], args) -> dict:
 
     request_stats = summarize_requests(engine.request_records)
     step_stats = summarize_steps(engine.step_records)
+    groups = {}
+    if args.scenario == "mixed_long_short":
+        groups = {
+            "short": summarize_requests([
+                r for r in engine.request_records if 32 <= r.num_prompt_tokens <= 128
+            ]),
+            "long": summarize_requests([
+                r for r in engine.request_records if r.num_prompt_tokens == 3072
+            ]),
+        }
 
     complete = request_stats["num_requests"] == len(requests)
 
@@ -110,6 +120,9 @@ def measure(engine: LLM, requests: list[Request], args) -> dict:
         "scenario": args.scenario,
         "model": args.model,
         "seed": args.seed,
+        "prefill_attempt_interval": engine.scheduler.prefill_attempt_interval,
+        "prefill_watermark": engine.scheduler.prefill_watermark,
+        "request_groups": groups,
         "elapsed": elapsed,
         "total_requests": len(requests),
         "throughput": throughput,
@@ -139,6 +152,8 @@ def main():
     parser.add_argument("--num-steps", type=int)
     parser.add_argument("--json", type=str)
     parser.add_argument("--trace", type=str)
+    parser.add_argument("--prefill-attempt-interval", type=int, default=70)
+    parser.add_argument("--prefill-watermark", type=float, default=0.9)
 
     parser.add_argument("--max-num-seqs", type=int, default=512)
     parser.add_argument("--max-model-len", type=int, default=4096)
@@ -155,6 +170,8 @@ def main():
     parser.add_argument("--enforce-eager", action="store_true")
 
     args = parser.parse_args()
+    if args.prefill_attempt_interval < 1 or not 0 < args.prefill_watermark <= 1:
+        parser.error("Require interval >= 1 and 0 < watermark <= 1")
 
     args.model = os.path.expanduser(args.model)
 
@@ -167,6 +184,8 @@ def main():
         max_num_batched_tokens=args.max_num_batched_tokens,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enforce_eager=args.enforce_eager,
+        prefill_attempt_interval=args.prefill_attempt_interval,
+        prefill_watermark=args.prefill_watermark,
     )
 
     warmup(engine)
