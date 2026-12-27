@@ -15,6 +15,7 @@ class TestPrefillPolicy(unittest.TestCase):
             max_num_seqs=8, max_num_batched_tokens=4096, max_model_len=4096,
             eos=0, kvcache_block_size=256, num_kvcache_blocks=40,
             prefill_attempt_interval=70, prefill_watermark=0.9,
+            scheduler_policy="alternate", mixed_token_budget=1024,
         ))
         self.s.block_manager.compute_hash = lambda ids, prefix=-1: hash((tuple(ids), prefix))
 

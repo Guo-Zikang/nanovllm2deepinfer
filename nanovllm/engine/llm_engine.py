@@ -44,60 +44,127 @@ class LLMEngine:
         for p in self.ps:
             p.join()
 
-    def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
+    def add_request(self, prompt: str | list[int], sampling_params: SamplingParams,
+                    *, arrival_time: float | None = None) -> int:
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)
+        if arrival_time is not None:
+            seq.arrival_time = arrival_time
         self.scheduler.add(seq)
+        return seq.seq_id
 
     def step(self):
         t0 = perf_counter()
 
-        # 1. 调度请求，取出已经结束的请求
-        seqs, is_prefill = self.scheduler.schedule()
+        # 1. 获取完整调度计划
+        plan = self.scheduler.schedule_plan()
 
+        seqs = plan.seqs
+        use_varlen = plan.use_varlen
+
+        # 取走已经结束的请求
         finished = self.scheduler.finished
         self.scheduler.finished = []
 
         preempted = self.scheduler.preempted
         self.scheduler.preempted = []
 
+        # 保留旧接口的返回约定
         num_tokens = (
-            sum(seq.num_scheduled_tokens for seq in seqs)
-            if is_prefill else -len(seqs)
+            -plan.num_tokens
+            if plan.kind == "decode"
+            else plan.num_tokens
         )
 
         t1 = perf_counter()
 
-        # 2. 只有存在计算任务时才执行模型
+        # 2. 执行模型
         if seqs:
-            token_ids = self.model_runner.call("run", seqs, is_prefill)
+            token_ids = self.model_runner.call(
+                "run",
+                seqs,
+                use_varlen,
+            )
 
             t2 = perf_counter()
 
-            self.scheduler.postprocess(seqs, token_ids, is_prefill)
+            # 3. 后处理
+            output_tokens = self.scheduler.postprocess(
+                seqs,
+                token_ids,
+                use_varlen,
+                n_decode=plan.n_decode,
+            )
 
             t3 = perf_counter()
 
+            # 4. 采集调度器状态
+            block_manager = self.scheduler.block_manager
+
+            kv_usage = (
+                1
+                - len(block_manager.free_block_ids)
+                / len(block_manager.blocks)
+            )
+
+            # 5. 记录本步性能信息
             record = StepRecord(
-                is_prefill=is_prefill,
+                is_prefill=plan.kind == "prefill",
+                kind=plan.kind,
+
                 batch_size=len(seqs),
-                num_tokens=abs(num_tokens),
+                num_tokens=plan.num_tokens,
+
+                prefill_tokens=plan.prefill_tokens,
+                decode_tokens=plan.decode_tokens,
+                output_tokens=output_tokens,
+
                 wall=t3 - t0,
                 cpu_schedule=t1 - t0,
                 cpu_postprocess=t3 - t2,
+
                 seq_ids=[seq.seq_id for seq in seqs],
-                finished=[seq.seq_id for seq in seqs if seq.is_finished],
+
+                prefill_seq_ids=[
+                    seq.seq_id
+                    for seq in seqs[plan.n_decode:]
+                ],
+
+                decode_seq_ids=[
+                    seq.seq_id
+                    for seq in seqs[:plan.n_decode]
+                ],
+
+                finished=[
+                    seq.seq_id
+                    for seq in seqs
+                    if seq.is_finished
+                ],
+
                 preempted=preempted,
+
+                kv_usage=kv_usage,
+                waiting_size=len(self.scheduler.waiting),
+                running_size=len(self.scheduler.running),
+
                 **self.model_runner.last_timing,
             )
 
+            if plan.kind == "mixed":
+                record.token_budget = self.scheduler.step_budget
+                record.predicted_ms = self.scheduler.predicted_ms
+                record.deadline_decision = self.scheduler.decision
+                if record.deadline_decision:
+                    self.scheduler.deadline.committed(record.deadline_decision, record.num_tokens)
+                if self.scheduler.controller and record.used_cuda_graph:
+                    self.scheduler.controller.observe(record.num_tokens, record.wall)
             self.step_records.append(record)
 
             if self.trace is not None:
                 self.trace(record)
 
-        # 3. 统一释放 KV Cache，记录请求信息
+        # 6. 统一释放 KV Cache，归档请求
         outputs = []
 
         for seq in finished:
@@ -138,18 +205,29 @@ class LLMEngine:
         for prompt, sp in zip(prompts, sampling_params):
             self.add_request(prompt, sp)
         outputs = {}
-        prefill_throughput = decode_throughput = 0.
+        throughputs = {
+            "prefill": 0.0,
+            "decode": 0.0,
+            "mixed": 0.0,
+        }
+
         while not self.is_finished():
-            t = perf_counter()
             output, num_tokens = self.step()
-            if num_tokens > 0:
-                prefill_throughput = num_tokens / (perf_counter() - t)
-            else:
-                decode_throughput = -num_tokens / (perf_counter() - t)
-            pbar.set_postfix({
-                "Prefill": f"{int(prefill_throughput)}tok/s",
-                "Decode": f"{int(decode_throughput)}tok/s",
-            })
+
+            if num_tokens != 0:
+                record = self.step_records[-1]
+
+                if record.wall > 0:
+                    throughputs[record.kind] = (
+                        record.num_tokens / record.wall
+                    )
+
+                pbar.set_postfix({
+                    "Prefill": f"{int(throughputs['prefill'])}tok/s",
+                    "Decode": f"{int(throughputs['decode'])}tok/s",
+                    "Mixed": f"{int(throughputs['mixed'])}tok/s",
+                })
+
             for seq_id, token_ids, finish_reason in output:
                 outputs[seq_id] = {
                     "text": self.tokenizer.decode(token_ids),

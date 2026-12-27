@@ -21,6 +21,27 @@ class StepRecord:
     finished: list[int] = field(default_factory=list)
     preempted: list[int] = field(default_factory=list)
 
+    # Batch 类型
+    kind: str = ""
+
+    # Token 统计
+    prefill_tokens: int = 0
+    decode_tokens: int = 0
+    output_tokens: int = 0
+
+    # 请求组成
+    prefill_seq_ids: list[int] = field(default_factory=list)
+    decode_seq_ids: list[int] = field(default_factory=list)
+
+    # 调度器状态
+    kv_usage: float = 0.0
+    waiting_size: int = 0
+    running_size: int = 0
+    used_cuda_graph: bool = False
+    token_budget: int = 0
+    predicted_ms: float | None = None
+    deadline_decision: dict | None = None
+
     @property
     def gpu_busy(self) -> float:
         if self.wall <= 0:

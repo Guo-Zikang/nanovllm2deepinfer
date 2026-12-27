@@ -131,6 +131,12 @@ def measure(engine: LLM, requests: list[Request], args) -> dict:
         "preemptions": sum(
             len(s.preempted) for s in engine.step_records
         ),
+        "scheduler_policy": engine.scheduler.scheduler_policy,
+        "mixed_token_budget": engine.scheduler.mixed_token_budget,
+        "enforce_eager": args.enforce_eager,
+        "num_kvcache_blocks": len(
+            engine.scheduler.block_manager.blocks
+        ),
     }
 
 
@@ -155,6 +161,18 @@ def main():
     parser.add_argument("--prefill-attempt-interval", type=int, default=70)
     parser.add_argument("--prefill-watermark", type=float, default=0.9)
 
+    parser.add_argument(
+        "--scheduler-policy",
+        choices=["alternate", "sarathi"],
+        default="sarathi",
+    )
+
+    parser.add_argument(
+        "--mixed-token-budget",
+        type=int,
+        default=2048,
+    )
+
     parser.add_argument("--max-num-seqs", type=int, default=512)
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument(
@@ -167,7 +185,11 @@ def main():
         type=float,
         default=0.9,
     )
-    parser.add_argument("--enforce-eager", action="store_true")
+    parser.add_argument("--latency-profile")
+    parser.add_argument("--deadline-aware", action="store_true")
+    parser.add_argument("--dynamic-budget", action="store_true")
+    parser.add_argument("--enforce-eager", action="store_true", help="Disable all CUDA graphs")
+
 
     args = parser.parse_args()
     if args.prefill_attempt_interval < 1 or not 0 < args.prefill_watermark <= 1:
@@ -184,14 +206,26 @@ def main():
         max_num_batched_tokens=args.max_num_batched_tokens,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enforce_eager=args.enforce_eager,
+        dynamic_budget=args.dynamic_budget,
+        latency_profile=args.latency_profile,
+        deadline_aware=args.deadline_aware,
         prefill_attempt_interval=args.prefill_attempt_interval,
         prefill_watermark=args.prefill_watermark,
+
+        scheduler_policy=args.scheduler_policy,
+        mixed_token_budget=args.mixed_token_budget,
     )
 
     warmup(engine)
 
     report = measure(engine, requests, args)
 
+    for phase, stats in report["steps"].items():
+        if stats["num_steps"]:
+            print(f"{phase} graph hits={stats['graph_hits']}/{stats['num_steps']}")
+    report["dynamic_budget"] = args.dynamic_budget
+    report["latency_profile"] = args.latency_profile
+    report["deadline_aware"] = args.deadline_aware
     print(format_report(report))
 
     if args.json:

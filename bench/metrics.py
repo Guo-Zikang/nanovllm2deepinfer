@@ -45,13 +45,13 @@ TIMING_FIELDS = (
 def summarize_steps(records: list) -> dict:
     result = {}
 
-    for phase, is_prefill in [
-        ("prefill", True),
-        ("decode", False),
-    ]:
+    for phase in ("prefill", "decode", "mixed"):
         steps = [
             record for record in records
-            if record.is_prefill == is_prefill
+            if (
+                record.kind
+                or ("prefill" if record.is_prefill else "decode")
+            ) == phase
         ]
 
         total_wall = sum(s.wall for s in steps)
@@ -63,13 +63,50 @@ def summarize_steps(records: list) -> dict:
 
         total_tokens = sum(s.num_tokens for s in steps)
 
+        prefill_tokens = sum(s.prefill_tokens for s in steps)
+        decode_tokens = sum(s.decode_tokens for s in steps)
+        output_tokens = sum(s.output_tokens for s in steps)
+
         result[phase] = {
             "num_steps": len(steps),
+            "graph_hits": sum(s.used_cuda_graph for s in steps),
             "num_tokens": total_tokens,
-            "gpu_busy": total_gpu / total_wall if total_wall else 0.0,
-            "throughput": total_tokens / total_wall if total_wall else 0.0,
+
+            "prefill_tokens": prefill_tokens,
+            "decode_tokens": decode_tokens,
+            "output_tokens": output_tokens,
+
+            "total_wall": total_wall,
+
+            "gpu_busy": (
+                total_gpu / total_wall
+                if total_wall else 0.0
+            ),
+
+            "throughput": (
+                total_tokens / total_wall
+                if total_wall else 0.0
+            ),
+
+            "output_throughput": (
+                output_tokens / total_wall
+                if total_wall else 0.0
+            ),
+
             "batch_size": summarize_values(
                 [s.batch_size for s in steps]
+            ),
+
+            "kv_usage": summarize_values(
+                [s.kv_usage for s in steps]
+            ),
+
+            "waiting_size": summarize_values(
+                [s.waiting_size for s in steps]
+            ),
+
+            "running_size": summarize_values(
+                [s.running_size for s in steps]
             ),
         }
 
@@ -128,9 +165,26 @@ def format_report(report: dict) -> str:
         f"Output tokens (completed): {q['num_output_tokens']}",
     ]
 
-    if "prefill_attempt_interval" in report:
+    if "scheduler_policy" in report:
+        policy = report["scheduler_policy"]
+
+        lines.append(f"Scheduler policy: {policy}")
+        lines.append(f"Enforce eager: {report['enforce_eager']}")
+        lines.append(f"KV blocks: {report['num_kvcache_blocks']}")
+
+        if policy == "alternate":
+            lines.append(
+                f"Prefill interval: "
+                f"{report['prefill_attempt_interval']}"
+            )
+
+        elif policy == "sarathi":
+            lines.append(
+                f"Mixed token budget: "
+                f"{report['mixed_token_budget']}"
+            )
+
         lines.append(
-            f"Prefill interval: {report['prefill_attempt_interval']}  "
             f"KV watermark: {report['prefill_watermark']:.1%}"
         )
 
@@ -139,18 +193,55 @@ def format_report(report: dict) -> str:
     else:
         lines.append("Throughput: N/A (partial run)")
 
-    for phase in ("prefill", "decode"):
+    for phase in ("prefill", "decode", "mixed"):
         s = report["steps"][phase]
 
         if not s["num_steps"]:
             continue
 
         lines.append(f"\n===== {phase.upper()} =====")
+
         lines.append(f"Steps: {s['num_steps']}")
-        lines.append(f"Tokens: {s['num_tokens']}")
-        lines.append(f"Avg batch size: {s['batch_size']['mean']:.2f}")
-        lines.append(f"GPU busy: {s['gpu_busy']:.2%}")
-        lines.append(f"Throughput: {s['throughput']:.2f} tok/s")
+        lines.append(f"Compute tokens: {s['num_tokens']}")
+        lines.append(f"Prefill tokens: {s['prefill_tokens']}")
+        lines.append(f"Decode tokens: {s['decode_tokens']}")
+        lines.append(f"Output tokens: {s['output_tokens']}")
+
+        lines.append(
+            f"Total wall: {s['total_wall']:.3f} s"
+        )
+
+        lines.append(
+            f"Avg batch size: {s['batch_size']['mean']:.2f}"
+        )
+
+        lines.append(
+            f"GPU busy: {s['gpu_busy']:.2%}"
+        )
+
+        lines.append(
+            f"Compute throughput: {s['throughput']:.2f} tok/s"
+        )
+
+        lines.append(
+            f"Output throughput: {s['output_throughput']:.2f} tok/s"
+        )
+
+        lines.append(
+            f"Avg KV usage: {s['kv_usage']['mean']:.2%}"
+        )
+
+        lines.append(
+            f"Max KV usage: {s['kv_usage']['max']:.2%}"
+        )
+
+        lines.append(
+            f"Avg waiting size: {s['waiting_size']['mean']:.2f}"
+        )
+
+        lines.append(
+            f"Avg running size: {s['running_size']['mean']:.2f}"
+        )
 
         for key in TIMING_FIELDS:
             lines.append(

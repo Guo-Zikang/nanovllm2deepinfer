@@ -1,8 +1,163 @@
+import json
+import math
+from time import perf_counter
 from collections import deque
+from dataclasses import dataclass
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager, AllocStatus
+
+
+@dataclass
+class BatchPlan:
+    seqs: list[Sequence]
+    n_decode: int
+    q_lens: tuple[int, ...]
+
+    @property
+    def kind(self) -> str:
+        if not self.seqs:
+            return "empty"
+
+        if self.n_decode == 0:
+            return "prefill"
+
+        if self.n_decode == len(self.seqs):
+            return "decode"
+
+        return "mixed"
+
+    @property
+    def n_prefill(self) -> int:
+        return len(self.seqs) - self.n_decode
+
+    @property
+    def num_tokens(self) -> int:
+        return sum(self.q_lens)
+
+    @property
+    def decode_tokens(self) -> int:
+        return self.n_decode
+
+    @property
+    def prefill_tokens(self) -> int:
+        return self.num_tokens - self.decode_tokens
+
+    @property
+    def use_varlen(self) -> bool:
+        return self.kind in ("prefill", "mixed")
+
+
+class BudgetController:
+    """Hysteresis for a 30 ms inter-token target. Observe completed mixed steps only."""
+    def __init__(self, ceiling, max_seqs):
+        # Keep room for at least one prefill token whenever a row is available.
+        self.levels = sorted({ceiling} | {n for n in (512, 1024, 2048)
+                                         if max_seqs < n < ceiling})
+        self.index = len(self.levels) - 1
+        self.fast = 0
+
+    @property
+    def current(self):
+        return self.levels[self.index]
+
+    def observe(self, tokens, wall):
+        # Short tails and eager fallbacks are poor estimates of a full graph.
+        if tokens < .75 * self.current:
+            return
+        if wall >= .025:
+            self.index = max(0, self.index - 1)
+            self.fast = 0
+        elif wall <= .016 and self.index < len(self.levels) - 1:
+            self.fast += 1
+            if self.fast >= 8:
+                self.index += 1
+                self.fast = 0
+        else:
+            self.fast = 0
+
+
+class LatencyPredictor:
+    """Predict graph-backed Mixed Wall P90 in ms before allocating prefill."""
+    def __init__(self, path):
+        with open(path) as f:
+            profile = json.load(f)
+        self.width = profile["bin_width"]
+        self.rows = profile["p90_ms"]
+        if (profile["buckets"] != [1024, 2048] or not isinstance(self.width, int)
+                or self.width <= 0 or not self.rows or any(
+                    len(row) != 2 or not all(math.isfinite(x) and x > 0 for x in row)
+                    for row in self.rows)):
+            raise ValueError("Invalid latency profile")
+
+    def choose(self, decode, waiting):
+        # Estimate demand without modifying queues, page ownership or prefix cache.
+        demand = decode
+        for seq in waiting:
+            demand += len(seq) - seq.num_cached_tokens
+            if demand > 1024:
+                break
+        index = decode // self.width
+        if index >= len(self.rows):
+            return 1024, None
+        small, large = self.rows[index]
+        if demand <= 1024:
+            return 2048, small if demand > 512 else None
+        if large <= 25:
+            return 2048, large
+        return 1024, small
+
+
+class DeadlineBudget:
+    """Soft 500 ms first-token and 30 ms inter-token deadlines, times in ms."""
+    def __init__(self, predictor):
+        self.allow_urgent = True
+        self.model = predictor
+        self.cooldown = 0
+
+    def choose(self, running, waiting, now):
+        d = len(running)
+        index = d // self.model.width
+        unknown = index >= len(self.model.rows)
+        small, large = self.model.rows[min(index, len(self.model.rows)-1)]
+        # Last observed bin is a proxy only for estimating pending work.
+        decode_left = min(30 + 1000*(s.token_times[-1]-now)
+                          for s in running if s.token_times)
+        work = 0
+        slack = math.inf
+        for seq in waiting:
+            work += len(seq) - seq.num_cached_tokens
+            # A preempted request needs its next token, not a second TTFT.
+            left = (30 + 1000*(seq.token_times[-1]-now) if seq.token_times
+                    else 500 + 1000*(seq.arrival_time-now))
+            eta = math.ceil(work / (1024-d)) * small
+            slack = min(slack, left - eta)
+        reason = "protect_decode"
+        cap = 1024
+        predicted = small
+        if work + d <= 1024:
+            cap, reason = 2048, "fits_small"
+            if work + d <= 512:
+                predicted = None
+        elif not unknown:
+            # Reserve 5 ms normally, shrink the reserve as TTFT slack runs out.
+            reserve = min(5., max(0., slack / 20))
+            if large + reserve <= decode_left:
+                cap, predicted, reason = 2048, large, "within_deadline"
+            elif (self.allow_urgent and slack <= 0 and not self.cooldown and small <= decode_left
+                  and large <= decode_left + 2):
+                cap, predicted, reason = 2048, large, "urgent"
+        else:
+            reason = "uncalibrated"
+        info = dict(reason=reason, decode_left_ms=decode_left, min_slack_ms=slack)
+        return cap, None if unknown else predicted, info
+
+    def committed(self, info, tokens):
+        if info["reason"] == "urgent" and tokens > 1024:
+            self.cooldown = 31
+        else:
+            self.cooldown = max(0, self.cooldown - 1)
 
 
 class Scheduler:
@@ -21,6 +176,17 @@ class Scheduler:
         self.prefill_attempt_interval = config.prefill_attempt_interval
         self.prefill_watermark = config.prefill_watermark
         self.decode_step = 0
+        self.scheduler_policy = config.scheduler_policy
+        self.mixed_token_budget = config.mixed_token_budget
+        self.controller = (BudgetController(self.mixed_token_budget, self.max_num_seqs)
+                           if getattr(config, "dynamic_budget", False) else None)
+        self.step_budget = self.mixed_token_budget
+        profile = getattr(config, "latency_profile", None)
+        self.predictor = LatencyPredictor(profile) if profile else None
+        self.deadline = (DeadlineBudget(self.predictor)
+                         if getattr(config, "deadline_aware", False) else None)
+        self.decision = None
+        self.predicted_ms = None
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -60,20 +226,34 @@ class Scheduler:
 
         return kv_usage <= self.prefill_watermark
 
-    def schedule(self) -> tuple[list[Sequence], bool]:
-        # Remove finished sequences
+    def _remove_finished(self) -> None:
         for queue in (self.running, self.waiting):
             for _ in range(len(queue)):
                 seq = queue.popleft()
+
                 if seq.is_finished:
                     self.finished.append(seq)
                 else:
                     queue.append(seq)
 
+    def schedule_plan(self) -> BatchPlan:
+        self._remove_finished()
+
+        if self.scheduler_policy == "alternate":
+            return self._schedule_alternate()
+
+        if self.scheduler_policy == "sarathi":
+            return self._schedule_sarathi()
+
+        raise ValueError(
+            f"Unknown scheduler policy: {self.scheduler_policy}"
+        )
+
+    def _schedule_alternate(self) -> BatchPlan:
         scheduled_seqs = []
         num_batched_tokens = 0
 
-        # prefill
+        # Prefill
         want_prefill = self._want_prefill()
 
         while (
@@ -123,15 +303,28 @@ class Scheduler:
         # Prefill 成功
         if scheduled_seqs:
             self.decode_step = 0
-            return scheduled_seqs, True
 
-        # 没有可执行的 Decode 请求
+            return BatchPlan(
+                seqs=scheduled_seqs,
+                n_decode=0,
+                q_lens=tuple(
+                    seq.num_scheduled_tokens
+                    for seq in scheduled_seqs
+                ),
+            )
+
+        # 空调度步
         if not self.running:
-            return [], False
+            return BatchPlan(
+                seqs=[],
+                n_decode=0,
+                q_lens=(),
+            )
 
-        # decode
+        # Decode
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
+
             while not self.block_manager.can_append(seq):
                 if self.running:
                     self.preempt(self.running.pop())
@@ -143,12 +336,166 @@ class Scheduler:
                 seq.is_prefill = False
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
-        assert scheduled_seqs
-        self.running.extendleft(reversed(scheduled_seqs))
 
+        assert scheduled_seqs
+
+        self.running.extendleft(reversed(scheduled_seqs))
         self.decode_step += 1
 
-        return scheduled_seqs, False
+        return BatchPlan(
+            seqs=scheduled_seqs,
+            n_decode=len(scheduled_seqs),
+            q_lens=(1,) * len(scheduled_seqs),
+        )
+
+    def _schedule_sarathi(self) -> BatchPlan:
+        scheduled_seqs = []
+        self.step_budget = (self.controller.current if self.controller and self.running
+                            else self.mixed_token_budget)
+        self.step_budget = min(self.step_budget, self.max_num_batched_tokens)
+        remaining = self.step_budget
+
+        # 保存尚未完成的 Chunked Prefill 请求
+        pending = None
+        if self.waiting and self.waiting[0].block_table:
+            pending = self.waiting.popleft()
+
+        # 记录本步是否发生抢占
+        num_preempted_before = len(self.preempted)
+
+        # ========================================
+        # Phase 1: 优先调度 Decode
+        # ========================================
+
+        while (
+            self.running
+            and remaining > 0
+            and len(scheduled_seqs) < self.max_num_seqs
+        ):
+            seq = self.running.popleft()
+
+            while not self.block_manager.can_append(seq):
+                if self.running:
+                    self.preempt(self.running.pop())
+                else:
+                    self.preempt(seq)
+                    break
+            else:
+                seq.num_scheduled_tokens = 1
+                seq.is_prefill = False
+
+                self.block_manager.may_append(seq)
+
+                scheduled_seqs.append(seq)
+                remaining -= 1
+
+        # 恢复已调度的 Decode 请求
+        self.running.extendleft(reversed(scheduled_seqs))
+
+        # 固定 Decode 请求数量
+        n_decode = len(scheduled_seqs)
+
+        # 判断本轮是否发生抢占
+        did_preempt = len(self.preempted) > num_preempted_before
+
+        # ========================================
+        # Phase 2: 恢复未完成的 Chunked Prefill
+        # ========================================
+
+        if pending is not None:
+            self.waiting.appendleft(pending)
+
+        # ========================================
+        self.predicted_ms = None
+        self.decision = None
+        if self.predictor and n_decode and self.waiting and not did_preempt:
+            if self.deadline:
+                self.step_budget, self.predicted_ms, self.decision = self.deadline.choose(
+                    scheduled_seqs, self.waiting, perf_counter())
+            else:
+                self.step_budget, self.predicted_ms = self.predictor.choose(n_decode, self.waiting)
+            remaining = self.step_budget - n_decode
+
+        # Phase 3: 调度 Prefill
+        # ========================================
+
+        while (
+            self.waiting
+            and remaining > 0
+            and len(scheduled_seqs) < self.max_num_seqs
+        ):
+            seq = self.waiting[0]
+
+            # 新请求需要进行资源准入判断
+            if not seq.block_table:
+
+                # 本步发生过抢占，不再接纳新请求
+                if did_preempt:
+                    break
+
+                # 检查并发上限
+                if len(self.running) >= self.max_num_seqs:
+                    break
+
+                # 检查 KV Cache 水位线
+                num_blocks = len(self.block_manager.blocks)
+                num_free_blocks = len(self.block_manager.free_block_ids)
+
+                kv_usage = 1 - num_free_blocks / num_blocks
+
+                if self.running and kv_usage > self.prefill_watermark:
+                    break
+
+                # 检查实际资源是否足够
+                status, num_cached_blocks = (
+                    self.block_manager.can_allocate(seq)
+                )
+
+                if status == AllocStatus.NEVER:
+                    seq.status = SequenceStatus.FINISHED_IGNORED
+                    self.waiting.popleft()
+                    self.finished.append(seq)
+                    continue
+
+                if status == AllocStatus.LATER:
+                    break
+
+                self.block_manager.allocate(seq, num_cached_blocks)
+
+            # 计算尚未完成的 Prefill Token 数量
+            num_tokens = seq.num_tokens - seq.num_cached_tokens
+
+            seq.num_scheduled_tokens = min(num_tokens, remaining)
+            seq.is_prefill = True
+
+            remaining -= seq.num_scheduled_tokens
+            scheduled_seqs.append(seq)
+
+            # 当前请求被切分，保留在 waiting 队首
+            if seq.num_scheduled_tokens < num_tokens:
+                break
+
+            # Prefill 完整完成
+            seq.status = SequenceStatus.RUNNING
+            self.waiting.popleft()
+            self.running.append(seq)
+
+        # ========================================
+        # 返回调度计划
+        # ========================================
+
+        return BatchPlan(
+            seqs=scheduled_seqs,
+            n_decode=n_decode,
+            q_lens=tuple(
+                seq.num_scheduled_tokens
+                for seq in scheduled_seqs
+            ),
+        )
+
+    def schedule(self) -> tuple[list[Sequence], bool]:
+        plan = self.schedule_plan()
+        return plan.seqs, plan.use_varlen
 
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
@@ -158,21 +505,43 @@ class Scheduler:
         seq.num_preemptions += 1
         self.preempted.append(seq.seq_id)
 
-    def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
-        for seq, token_id in zip(seqs, token_ids):
+    def postprocess(
+        self,
+        seqs: list[Sequence],
+        token_ids: list[int],
+        is_prefill: bool,
+        n_decode: int | None = None,
+    ) -> int:
+        output_tokens = 0
+        # 兼容原来的纯 Prefill / Decode 调用
+        if n_decode is None:
+            n_decode = 0 if is_prefill else len(seqs)
+
+        assert 0 <= n_decode <= len(seqs)
+        assert len(seqs) == len(token_ids)
+
+        for i, (seq, token_id) in enumerate(zip(seqs, token_ids)):
             # 跳过已经进入终态的请求
             if seq.is_finished:
                 continue
 
+            # 判断当前请求的执行阶段
+            is_decode_seq = i < n_decode
+
+            # 更新 KV Cache 状态
             self.block_manager.hash_blocks(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
 
-            if is_prefill and seq.num_cached_tokens < seq.num_tokens:
+            # 尚未完成的 Prefill 不产生有效输出
+            if not is_decode_seq and seq.num_cached_tokens < seq.num_tokens:
                 continue
 
+            # 追加有效输出 Token
             seq.append_token(token_id)
+            output_tokens += 1
 
+            # 判断结束条件
             if not seq.ignore_eos and token_id == self.eos:
                 seq.status = SequenceStatus.FINISHED_STOPPED
 
@@ -181,3 +550,5 @@ class Scheduler:
                 or seq.num_tokens >= self.max_model_len
             ):
                 seq.status = SequenceStatus.FINISHED_LENGTH_CAPPED
+
+        return output_tokens

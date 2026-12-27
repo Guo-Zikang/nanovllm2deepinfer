@@ -26,7 +26,7 @@ class TestLifecycle(unittest.TestCase):
         e.scheduler = self.s = Scheduler(SimpleNamespace(
             max_num_seqs=8, max_num_batched_tokens=2048, max_model_len=1536,
             eos=0, kvcache_block_size=256, num_kvcache_blocks=4, prefill_attempt_interval=1,
-            prefill_watermark=1.0,
+            prefill_watermark=1.0, scheduler_policy="alternate", mixed_token_budget=1024,
         ))
         self.b = self.s.block_manager
         self.b.compute_hash = lambda ids, prefix=-1: hash((tuple(ids), prefix))

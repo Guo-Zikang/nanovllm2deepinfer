@@ -37,10 +37,16 @@ class ModelRunner:
         self.sample_end = torch.cuda.Event(enable_timing=True)
 
         self.last_timing = {}
+        self.use_varlen_graphs = not self.enforce_eager and self.world_size == 1
+        self.varlen_graphs = None
         self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
             self.capture_cudagraph()
+            if self.use_varlen_graphs:
+                from nanovllm.engine.varlen_graph import VarlenGraphs
+                with torch.inference_mode():
+                    self.varlen_graphs = VarlenGraphs(self)
         torch.set_default_device("cpu")
         torch.set_default_dtype(default_dtype)
 
@@ -60,6 +66,7 @@ class ModelRunner:
             if self.rank == 0:
                 self.shm.unlink()
         if not self.enforce_eager:
+            self.varlen_graphs = None
             del self.graphs, self.graph_pool
         torch.cuda.synchronize()
         dist.destroy_process_group()
@@ -119,6 +126,10 @@ class ModelRunner:
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
         assert config.num_kvcache_blocks > 0
         self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+        if self.use_varlen_graphs:
+            assert config.num_kvcache_blocks >= 2
+            config.num_kvcache_blocks -= 1
+            self.kv_cache[:, :, -1].zero_()
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
@@ -165,7 +176,11 @@ class ModelRunner:
                 else:
                     slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
                 slot_mapping.extend(range(slot_start, slot_end))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
+        # Even the first chunk needs paged KV when replaying a varlen graph.
+        # A fresh eager prefill can still consume contiguous K/V directly.
+        bucket = (self.varlen_graphs.bucket(len(input_ids), len(seqs))
+                  if self.varlen_graphs is not None else None)
+        if bucket is not None or cu_seqlens_k[-1] > cu_seqlens_q[-1]:
             block_tables = self.prepare_block_tables(seqs)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
@@ -199,9 +214,24 @@ class ModelRunner:
         return temperatures
 
     @torch.inference_mode()
-    def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
-        if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
-            return self.model.compute_logits(self.model(input_ids, positions))
+    def run_model(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        use_varlen: bool,
+    ):
+        self.used_cuda_graph = False
+        if use_varlen and self.varlen_graphs is not None:
+            ctx = get_context()
+            key = self.varlen_graphs.bucket(len(input_ids), len(ctx.cu_seqlens_q) - 1)
+            if key is not None and ctx.block_tables is not None:
+                hidden = self.varlen_graphs.replay(input_ids, positions, key)
+                self.used_cuda_graph = True
+                return self.model.compute_logits(hidden)
+        if use_varlen or self.enforce_eager or input_ids.size(0) > self.graph_bs[-1]:
+            return self.model.compute_logits(
+                self.model(input_ids, positions)
+            )
         else:
             bs = input_ids.size(0)
             context = get_context()
@@ -215,21 +245,23 @@ class ModelRunner:
             graph_vars["context_lens"][:bs] = context.context_lens
             graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
             graph.replay()
+            self.used_cuda_graph = True
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+    def run(self, seqs: list[Sequence], use_varlen: bool) -> list[int]:
         t0 = perf_counter()
 
         input_ids, positions = (
             self.prepare_prefill(seqs)
-            if is_prefill else self.prepare_decode(seqs)
+            if use_varlen
+            else self.prepare_decode(seqs)
         )
         temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
 
         t1 = perf_counter()
 
         self.forward_start.record()
-        logits = self.run_model(input_ids, positions, is_prefill)
+        logits = self.run_model(input_ids, positions, use_varlen)
         self.forward_end.record()
 
         t2 = perf_counter()
@@ -243,6 +275,7 @@ class ModelRunner:
             t3 = perf_counter()
 
             self.last_timing = {
+                "used_cuda_graph": self.used_cuda_graph,
                 "cpu_prepare": t1 - t0,
                 "cpu_launch": t2 - t1,
                 "cpu_sample_wait": t3 - t2,
@@ -269,7 +302,7 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        self.graph_bs = sorted({min(b, max_bs) for b in [1, 2, 4, 8, max_bs, *range(16, max_bs, 16)]})
         self.graphs = {}
         self.graph_pool = None
 
