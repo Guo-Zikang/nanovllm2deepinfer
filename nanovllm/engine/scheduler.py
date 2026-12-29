@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager, AllocStatus
+from nanovllm.sampling_params import SamplingParams
 
 
 @dataclass
@@ -199,9 +200,16 @@ class Scheduler:
             False,
         )
         self.recomputed_tokens = 0
+        self.prompted: deque[Sequence] = deque()
+
+        self.clone_pairs: list[tuple[int, int]] = []
 
     def is_finished(self):
-        return not self.waiting and not self.running
+        return (
+            not self.waiting
+            and not self.running
+            and not self.prompted
+        )
 
     def add(self, seq: Sequence):
         if seq.num_prompt_tokens > self.max_model_len - 1:
@@ -212,7 +220,11 @@ class Scheduler:
     def abort(self, seq_ids: list[int]):
         seq_ids = set(seq_ids)
 
-        for queue in (self.waiting, self.running):
+        for queue in (
+            self.waiting,
+            self.running,
+            self.prompted,
+        ):
             for seq in queue:
                 if seq.seq_id in seq_ids and not seq.is_finished:
                     seq.status = SequenceStatus.FINISHED_ABORTED
@@ -239,7 +251,11 @@ class Scheduler:
         return kv_usage <= self.prefill_watermark
 
     def _remove_finished(self) -> None:
-        for queue in (self.running, self.waiting):
+        for queue in (
+            self.running,
+            self.waiting,
+            self.prompted,
+        ):
             for _ in range(len(queue)):
                 seq = queue.popleft()
 
@@ -252,14 +268,69 @@ class Scheduler:
         self._remove_finished()
 
         if self.scheduler_policy == "alternate":
-            return self._schedule_alternate()
+            plan = self._schedule_alternate()
 
-        if self.scheduler_policy == "sarathi":
-            return self._schedule_sarathi()
+        elif self.scheduler_policy == "sarathi":
+            plan = self._schedule_sarathi()
 
-        raise ValueError(
-            f"Unknown scheduler policy: {self.scheduler_policy}"
-        )
+        else:
+            raise ValueError(
+                f"Unknown scheduler policy: "
+                f"{self.scheduler_policy}"
+            )
+
+        # 所有请求都无法推进时，尝试解除 COW 资源阻塞
+        if (
+            not plan.seqs
+            and not self.running
+            and not self.finished
+        ):
+            while (
+                self.prompted
+                and not self.block_manager.free_block_ids
+            ):
+                self.preempt(self.prompted.pop())
+
+        return plan
+
+    def _admit_prompted(self):
+        bm = self.block_manager
+
+        while self.prompted and len(self.running) < self.max_num_seqs:
+            child = self.prompted[0]
+
+            block_idx, offset = divmod(
+                child.num_cached_tokens,
+                self.block_size,
+            )
+
+            src = child.block_table[block_idx]
+
+            # 目标 Block 仍被多个 Sequence 共享
+            if bm.blocks[src].ref_count > 1:
+                if not bm.free_block_ids:
+                    break
+
+                dst = bm._allocate_block()
+
+                # 需要保留当前 Block 中的历史 KV
+                if offset > 0:
+                    self.clone_pairs.append((src, dst))
+
+                # 更新 Child 的逻辑映射
+                child.block_table[block_idx] = dst
+
+                # 释放对原 Block 的引用
+                bm.unpin([src])
+
+            # 释放目标 Block 之后不再需要的引用
+            bm.unpin(child.block_table[block_idx + 1:])
+            del child.block_table[block_idx + 1:]
+
+            self.prompted.popleft()
+
+            child.status = SequenceStatus.RUNNING
+            self.running.append(child)
 
     def _decode(self, limit: int) -> list[Sequence]:
         # 按已生成的 Token 数升序排列
@@ -369,6 +440,9 @@ class Scheduler:
                 ),
             )
 
+        # Prefill 未被调度，尝试接纳 Fork 子请求
+        self._admit_prompted()
+
         # 空调度步
         if not self.running:
             return BatchPlan(
@@ -407,6 +481,8 @@ class Scheduler:
         # ========================================
         # Phase 1: 优先调度 Decode
         # ========================================
+
+        self._admit_prompted()
 
         scheduled_seqs = self._decode(
             min(remaining, self.max_num_seqs)
@@ -519,6 +595,41 @@ class Scheduler:
         plan = self.schedule_plan()
         return plan.seqs, plan.use_varlen
 
+    def fork(self, parent: Sequence) -> Sequence:
+        # 子请求独立采样，不再递归 Fork
+        params = SamplingParams(
+            temperature=parent.temperature,
+            max_tokens=parent.max_tokens,
+            ignore_eos=parent.ignore_eos,
+            n=1,
+        )
+
+        # 子请求只继承原始 Prompt
+        child = Sequence(
+            parent.prompt_token_ids,
+            params,
+        )
+
+        # 所有分支共享原始请求的到达时间
+        child.arrival_time = parent.arrival_time
+
+        # 复制逻辑 Block Table，共享物理 KV Block
+        child.block_table = parent.block_table.copy()
+
+        # 保留最后一个 Prompt Token，供后续重新计算
+        child.num_cached_tokens = min(
+            parent.num_cached_tokens,
+            child.num_tokens - 1,
+        )
+
+        # 增加物理 Block 引用计数
+        self.block_manager.pin(child.block_table)
+
+        # 等待后续 COW 和 Decode 准入
+        self.prompted.append(child)
+
+        return child
+
     def preempt(self, seq: Sequence):
         # 1. 记录抢占信息
         seq.num_preemptions += 1
@@ -576,6 +687,15 @@ class Scheduler:
             # 追加有效输出 Token
             seq.append_token(token_id)
             output_tokens += 1
+
+            # 首次 Prefill 完成后创建并行采样分支
+            if (
+                not is_decode_seq
+                and seq.n > 1
+                and seq.num_completion_tokens == 1
+            ):
+                for _ in range(seq.n - 1):
+                    self.fork(seq)
 
             # 判断结束条件
             if not seq.ignore_eos and token_id == self.eos:

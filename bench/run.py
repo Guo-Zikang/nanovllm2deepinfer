@@ -36,9 +36,10 @@ def drive(
             req = requests[i]
 
             params = SamplingParams(
-                temperature=0.6,
+                temperature=req.temperature,
                 ignore_eos=True,
                 max_tokens=req.max_tokens,
+                n=req.n,
             )
 
             engine.add_request(req.prompt_token_ids, params)
@@ -134,8 +135,16 @@ def measure(engine: LLM, requests: list[Request], args) -> dict:
             ]),
         }
 
-    # 所有请求是否都已经进入终态
-    complete = len(records) == len(requests)
+    # 输入请求数量
+    num_input_requests = len(requests)
+
+    # 预期输出分支数量
+    expected_outputs = sum(
+        req.n for req in requests
+    )
+
+    # 所有预期分支是否都已进入终态
+    complete = len(records) == expected_outputs
 
     # 成功请求产生的 Token
     successful_tokens = request_stats["num_output_tokens"]
@@ -150,8 +159,8 @@ def measure(engine: LLM, requests: list[Request], args) -> dict:
 
     # 请求成功率
     success_rate = (
-        len(successful) / len(requests)
-        if complete and requests
+        len(successful) / expected_outputs
+        if complete and expected_outputs > 0
         else None
     )
 
@@ -179,6 +188,19 @@ def measure(engine: LLM, requests: list[Request], args) -> dict:
         else None
     )
 
+    # KV Cache 峰值占用
+    num_blocks = len(
+        engine.scheduler.block_manager.blocks
+    )
+
+    peak_kv_blocks = max(
+        (
+            round(step.kv_usage * num_blocks)
+            for step in engine.step_records
+        ),
+        default=0,
+    )
+
     return {
         "scenario": args.scenario,
         "model": args.model,
@@ -187,7 +209,8 @@ def measure(engine: LLM, requests: list[Request], args) -> dict:
         "prefill_watermark": engine.scheduler.prefill_watermark,
         "request_groups": groups,
         "elapsed": elapsed,
-        "total_requests": len(requests),
+        "num_input_requests": num_input_requests,
+        "total_requests": expected_outputs,
         "throughput": throughput,
         "steps": step_stats,
         "requests": request_stats,
@@ -219,6 +242,8 @@ def measure(engine: LLM, requests: list[Request], args) -> dict:
 
         "recomputed_tokens": recomputed_tokens,
         "recompute_ratio": recompute_ratio,
+
+        "peak_kv_blocks": peak_kv_blocks,
     }
 
 

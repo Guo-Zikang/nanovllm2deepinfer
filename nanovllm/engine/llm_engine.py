@@ -85,6 +85,17 @@ class LLMEngine:
 
         t1 = perf_counter()
 
+        # 取走本步 COW 复制任务
+        clone_pairs = self.scheduler.clone_pairs
+        self.scheduler.clone_pairs = []
+
+        # 在模型前向之前完成 KV Block 复制
+        if clone_pairs:
+            self.model_runner.call(
+                "clone_blocks",
+                clone_pairs,
+            )
+
         # 2. 执行模型
         if seqs:
             token_ids = self.model_runner.call(
@@ -206,9 +217,25 @@ class LLMEngine:
         sampling_params: SamplingParams | list[SamplingParams],
         use_tqdm: bool = True,
     ) -> list[dict]:
-        pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(prompts)
+
+        if len(sampling_params) != len(prompts):
+            raise ValueError(
+                "sampling_params and prompts must have the same length"
+            )
+
+        num_outputs = sum(
+            sp.n for sp in sampling_params
+        )
+
+        pbar = tqdm(
+            total=num_outputs,
+            desc="Generating",
+            dynamic_ncols=True,
+            disable=not use_tqdm,
+        )
+
         for prompt, sp in zip(prompts, sampling_params):
             self.add_request(prompt, sp)
         outputs = {}

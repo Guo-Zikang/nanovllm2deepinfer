@@ -173,6 +173,20 @@ class ModelRunner:
                 module.v_cache = self.kv_cache[1, layer_id]
                 layer_id += 1
 
+    @torch.inference_mode()
+    def clone_blocks(
+        self,
+        pairs: list[tuple[int, int]],
+    ):
+        if not pairs:
+            return
+
+        src, dst = zip(*pairs)
+
+        self.kv_cache[:, :, list(dst)] = (
+            self.kv_cache[:, :, list(src)]
+        )
+
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
         block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]

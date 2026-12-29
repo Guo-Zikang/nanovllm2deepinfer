@@ -109,19 +109,21 @@ class BlockManager:
         seq.num_cached_tokens = num_cached_blocks * self.block_size
 
     def deallocate(self, seq: Sequence):
-        for block_id in reversed(seq.block_table):
-            block = self.blocks[block_id]
-            block.ref_count -= 1
-            if block.ref_count == 0:
-                self._deallocate_block(block_id)
+        self.unpin(seq.block_table[::-1])
+
         seq.num_cached_tokens = 0
         seq.block_table.clear()
 
     def can_append(self, seq: Sequence) -> bool:
-        return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)
+        missing = seq.num_blocks - len(seq.block_table)
+
+        assert missing in (0, 1)
+
+        return len(self.free_block_ids) >= missing
+
 
     def may_append(self, seq: Sequence):
-        if len(seq) % self.block_size == 1:
+        if len(seq.block_table) < seq.num_blocks:
             seq.block_table.append(self._allocate_block())
 
     def hash_blocks(self, seq: Sequence):
@@ -135,3 +137,23 @@ class BlockManager:
             h = self.compute_hash(token_ids, h)
             block.update(h, token_ids)
             self.hash_to_block_id[h] = block.block_id
+
+    def pin(self, block_ids: list[int]):
+        for block_id in block_ids:
+            block = self.blocks[block_id]
+
+            assert block.ref_count > 0
+
+            block.ref_count += 1
+
+
+    def unpin(self, block_ids: list[int]):
+        for block_id in block_ids:
+            block = self.blocks[block_id]
+
+            assert block.ref_count > 0
+
+            block.ref_count -= 1
+
+            if block.ref_count == 0:
+                self._deallocate_block(block_id)

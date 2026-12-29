@@ -7,6 +7,8 @@ class Request:
     arrival_step: int
     prompt_token_ids: list[int]
     max_tokens: int
+    temperature: float = 0.6
+    n: int = 1
 
 
 def random_prompt(
@@ -157,6 +159,74 @@ def many_small(seed: int = 0) -> list[Request]:
         for _ in range(512)
     ]
 
+def parallel_sampling(seed: int = 0) -> list[Request]:
+    rng = Random(seed)
+
+    prompts = [
+        [rng.randint(0, 10000) for _ in range(2048)]
+        for _ in range(16)
+    ]
+
+    return [
+        Request(
+            arrival_step=0,
+            prompt_token_ids=prompt.copy(),
+            max_tokens=64,
+            temperature=1.0,
+        )
+        for prompt in prompts
+        for _ in range(4)
+    ]
+
+def parallel_sampling_interleaved(
+    seed: int = 0,
+) -> list[Request]:
+    rng = Random(seed)
+
+    prompts = [
+        [rng.randint(0, 10000) for _ in range(2048)]
+        for _ in range(16)
+    ]
+
+    return [
+        Request(
+            arrival_step=0,
+            prompt_token_ids=prompt.copy(),
+            max_tokens=64,
+            temperature=1.0,
+        )
+        for _ in range(4)
+        for prompt in prompts
+    ]
+
+def parallel_sampling_fork(
+    seed: int = 0,
+) -> list[Request]:
+    rng = Random(seed)
+
+    return [
+        Request(
+            arrival_step=0,
+            prompt_token_ids=[
+                rng.randint(0, 10000)
+                for _ in range(2048)
+            ],
+            max_tokens=64,
+            temperature=1.0,
+            n=4,
+        )
+        for _ in range(16)
+    ]
+
+def parallel_sampling_fork_2049(
+    seed: int = 0,
+) -> list[Request]:
+    requests = parallel_sampling_fork(seed)
+
+    for req in requests:
+        req.prompt_token_ids.append(1)
+
+    return requests
 
 SCENARIOS = {
     "steady_decode": steady_decode,
@@ -165,4 +235,10 @@ SCENARIOS = {
     "kv_pressure_staggered": kv_pressure_staggered,
     "kv_pressure_longtail": kv_pressure_longtail,
     "many_small": many_small,
+    "parallel_sampling": parallel_sampling,
+    "parallel_sampling_interleaved":
+        parallel_sampling_interleaved,
+    "parallel_sampling_fork": parallel_sampling_fork,
+    "parallel_sampling_fork_2049":
+        parallel_sampling_fork_2049,
 }

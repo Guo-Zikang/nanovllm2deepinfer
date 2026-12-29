@@ -164,6 +164,16 @@ def format_report(report: dict) -> str:
         f"Completed: {q['num_requests']}/{report['total_requests']}",
         f"Output tokens (completed): {q['num_output_tokens']}",
     ]
+    if "num_input_requests" in report:
+        lines.append(
+            f"Input requests: "
+            f"{report['num_input_requests']}"
+        )
+
+        lines.append(
+            f"Expected outputs: "
+            f"{report['total_requests']}"
+        )
 
     if "scheduler_policy" in report:
         policy = report["scheduler_policy"]
@@ -171,6 +181,10 @@ def format_report(report: dict) -> str:
         lines.append(f"Scheduler policy: {policy}")
         lines.append(f"Enforce eager: {report['enforce_eager']}")
         lines.append(f"KV blocks: {report['num_kvcache_blocks']}")
+        if "peak_kv_blocks" in report:
+            lines.append(
+                f"Peak KV blocks: {report['peak_kv_blocks']}"
+            )
 
         if policy == "alternate":
             lines.append(
