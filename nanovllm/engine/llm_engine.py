@@ -37,6 +37,7 @@ class LLMEngine:
         self.step_records = []
         self.request_records = []
         self.trace = None
+        self.total_recomputed_tokens = 0
 
     def exit(self):
         self.model_runner.call("exit")
@@ -69,6 +70,11 @@ class LLMEngine:
 
         preempted = self.scheduler.preempted
         self.scheduler.preempted = []
+
+        # 取走本步的重计算 Token 数量
+        recomputed_tokens = self.scheduler.recomputed_tokens
+        self.scheduler.recomputed_tokens = 0
+        self.total_recomputed_tokens += recomputed_tokens
 
         # 保留旧接口的返回约定
         num_tokens = (
@@ -119,6 +125,7 @@ class LLMEngine:
                 prefill_tokens=plan.prefill_tokens,
                 decode_tokens=plan.decode_tokens,
                 output_tokens=output_tokens,
+                recomputed_tokens=recomputed_tokens,
 
                 wall=t3 - t0,
                 cpu_schedule=t1 - t0,

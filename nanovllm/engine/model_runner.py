@@ -123,12 +123,48 @@ class ModelRunner:
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
-        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
-        assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+        # 根据显存预算计算物理 Block 数量
+        physical_capacity = int(
+            total * config.gpu_memory_utilization
+            - used - peak + current
+        ) // block_bytes
+
+        # Varlen CUDA Graph 需要额外的 Dummy Block
+        reserved_blocks = int(self.use_varlen_graphs)
+
+        # 实际可供 Scheduler 使用的 Block 数量
+        available_blocks = physical_capacity - reserved_blocks
+
+        if available_blocks <= 0:
+            raise RuntimeError("Insufficient KV cache memory")
+
+        # 实验中可以手动指定固定容量
+        if config.kv_blocks_override is not None:
+            if config.kv_blocks_override > available_blocks:
+                raise ValueError(
+                    f"Requested {config.kv_blocks_override} KV blocks, "
+                    f"but only {available_blocks} are available"
+                )
+
+            config.num_kvcache_blocks = config.kv_blocks_override
+        else:
+            config.num_kvcache_blocks = available_blocks
+
+        # 实际分配的物理 Block 包括 Dummy Block
+        num_physical_blocks = (
+            config.num_kvcache_blocks + reserved_blocks
+        )
+
+        self.kv_cache = torch.empty(
+            2,
+            hf_config.num_hidden_layers,
+            num_physical_blocks,
+            self.block_size,
+            num_kv_heads,
+            head_dim,
+        )
+
         if self.use_varlen_graphs:
-            assert config.num_kvcache_blocks >= 2
-            config.num_kvcache_blocks -= 1
             self.kv_cache[:, :, -1].zero_()
         layer_id = 0
         for module in self.model.modules():

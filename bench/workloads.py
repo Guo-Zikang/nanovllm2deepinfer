@@ -72,6 +72,78 @@ def kv_pressure(seed: int = 0) -> list[Request]:
         for _ in range(512)
     ]
 
+def kv_pressure_staggered(seed: int = 0) -> list[Request]:
+    requests = kv_pressure(seed)
+
+    for i, req in enumerate(requests):
+        req.arrival_step = 0 if i < 256 else 100
+
+    return requests
+
+def kv_pressure_longtail(seed: int = 0) -> list[Request]:
+    from math import exp, log
+    from statistics import NormalDist
+
+    # 复用之前的请求，保持 Prompt 和到达时间一致
+    requests = kv_pressure_staggered(seed)
+
+    n = len(requests)
+
+    # 保持总输出 Token 数量一致
+    target = sum(req.max_tokens for req in requests)
+
+    normal = NormalDist()
+
+    sigma = 1.35
+    max_output = 3072
+
+    # 二分搜索合适的 mu
+    lo = 0.0
+    hi = log(max_output)
+
+    for _ in range(35):
+        mu = (lo + hi) / 2
+
+        # 截断位置对应的累积分布概率
+        p = normal.cdf(
+            (log(max_output) - mu) / sigma
+        )
+
+        # 使用等概率分位点生成输出长度
+        lengths = [
+            max(
+                1,
+                round(
+                    exp(
+                        mu
+                        + sigma * normal.inv_cdf(
+                            p * (i + 0.5) / n
+                        )
+                    )
+                ),
+            )
+            for i in range(n)
+        ]
+
+        if sum(lengths) < target:
+            lo = mu
+        else:
+            hi = mu
+
+    # 修正整数舍入误差
+    lengths[n // 2] += target - sum(lengths)
+
+    # 随机打乱长短请求的位置
+    rng = Random(seed + 2026)
+    rng.shuffle(lengths)
+
+    for req, length in zip(requests, lengths):
+        assert 1 <= length <= max_output
+        req.max_tokens = length
+
+    assert sum(req.max_tokens for req in requests) == target
+
+    return requests
 
 def many_small(seed: int = 0) -> list[Request]:
     rng = Random(seed)
@@ -90,5 +162,7 @@ SCENARIOS = {
     "steady_decode": steady_decode,
     "mixed_long_short": mixed_long_short,
     "kv_pressure": kv_pressure,
+    "kv_pressure_staggered": kv_pressure_staggered,
+    "kv_pressure_longtail": kv_pressure_longtail,
     "many_small": many_small,
 }

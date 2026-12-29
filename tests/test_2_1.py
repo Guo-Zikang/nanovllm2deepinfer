@@ -32,6 +32,7 @@ class TestLifecycle(unittest.TestCase):
         self.b.compute_hash = lambda ids, prefix=-1: hash((tuple(ids), prefix))
         e.trace = None
         e.step_records, e.request_records = [], []
+        e.total_recomputed_tokens = 0
         e.model_runner = SimpleNamespace(
             call=lambda op, seqs, prefill: [1] * len(seqs),
             last_timing=dict.fromkeys(("cpu_prepare", "cpu_launch", "cpu_sample_wait",

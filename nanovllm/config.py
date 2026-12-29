@@ -23,6 +23,14 @@ class Config:
     dynamic_budget: bool = False
     latency_profile: str | None = None
     deadline_aware: bool = False
+    # 抢占策略
+    preemption_policy: str = "longest"
+
+    # 抢占后是否直接终止
+    stop_preempted_request: bool = False
+
+    # 固定可用于调度的 KV Block 数量
+    kv_blocks_override: int | None = None
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
@@ -66,3 +74,15 @@ class Config:
                     "Require max_num_seqs <= mixed_token_budget "
                     "<= max_num_batched_tokens"
                 )
+        if self.preemption_policy not in {"tail", "longest"}:
+            raise ValueError(
+                f"Unknown preemption policy: {self.preemption_policy}"
+            )
+
+        if (
+            self.kv_blocks_override is not None
+            and self.kv_blocks_override <= 0
+        ):
+            raise ValueError(
+                "kv_blocks_override must be positive"
+            )

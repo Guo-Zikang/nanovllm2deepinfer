@@ -93,6 +93,19 @@ class Sequence:
         self.num_tokens += 1
         self.token_times.append(perf_counter())
 
+    def reset_for_recompute(self):
+        # 重置 KV Cache 计算进度
+        self.num_cached_tokens = 0
+
+        # 清除当前调度步的计算计划
+        self.num_scheduled_tokens = 0
+
+        # 清除尚未完成的在途 Token
+        self.total_inflight_tokens = 0
+
+        # 下一次调度需要重新执行 Prefill
+        self.is_prefill = True
+
     def __getstate__(self):
         last_state = self.last_token if not self.is_prefill else self.token_ids
         return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, last_state)

@@ -28,6 +28,7 @@ class StepRecord:
     prefill_tokens: int = 0
     decode_tokens: int = 0
     output_tokens: int = 0
+    recomputed_tokens: int = 0
 
     # 请求组成
     prefill_seq_ids: list[int] = field(default_factory=list)

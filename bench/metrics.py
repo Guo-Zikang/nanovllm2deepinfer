@@ -285,4 +285,55 @@ def format_report(report: dict) -> str:
         f"{q['num_preempted_requests']}"
     )
 
+    if "success_rate" in report:
+        lines.append("\n===== PREEMPTION & SUCCESS =====")
+
+        lines.append(
+            f"Successful requests: "
+            f"{q['num_requests']}/{report['total_requests']}"
+        )
+
+        lines.append(
+            f"Failed requests: "
+            f"{report['num_failed_requests']}"
+        )
+
+        lines.append(
+            f"Stopped by preemption: "
+            f"{report['num_stopped_preemptions']}"
+        )
+
+        if report["success_rate"] is not None:
+            lines.append(
+                f"Success rate: {report['success_rate']:.2%}"
+            )
+
+        lines.append(
+            f"Failed output tokens: "
+            f"{report['failed_output_tokens']}"
+        )
+
+        lines.append(
+            f"Recomputed tokens: "
+            f"{report['recomputed_tokens']}"
+        )
+
+        if report["recompute_ratio"] is not None:
+            lines.append(
+                f"Recompute ratio: "
+                f"{report['recompute_ratio']:.2%}"
+            )
+
+        if report["raw_throughput"] is not None:
+            lines.append(
+                f"Raw throughput: "
+                f"{report['raw_throughput']:.2f} tok/s"
+            )
+
+        if report["throughput"] is not None:
+            lines.append(
+                f"Successful throughput: "
+                f"{report['throughput']:.2f} tok/s"
+            )
+
     return "\n".join(lines)

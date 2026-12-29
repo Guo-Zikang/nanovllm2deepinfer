@@ -81,6 +81,7 @@ def warmup(engine: LLM):
 
     engine.step_records.clear()
     engine.request_records.clear()
+    engine.total_recomputed_tokens = 0
 
 
 def measure(engine: LLM, requests: list[Request], args) -> dict:
@@ -95,24 +96,86 @@ def measure(engine: LLM, requests: list[Request], args) -> dict:
         finally:
             engine.trace = None
 
-    request_stats = summarize_requests(engine.request_records)
+    records = engine.request_records
+
+    # 正常完成的请求
+    successful = [
+        r for r in records
+        if r.finish_reason in {"stop", "length"}
+    ]
+
+    # 所有非正常完成的终态请求
+    failed = [
+        r for r in records
+        if r.finish_reason not in {"stop", "length"}
+    ]
+
+    # 因抢占而被直接终止的请求
+    stopped = [
+        r for r in failed
+        if r.finish_reason == "insufficient_system_resource"
+    ]
+
+    # 请求延迟只统计正常完成的请求
+    request_stats = summarize_requests(successful)
     step_stats = summarize_steps(engine.step_records)
+
     groups = {}
+
     if args.scenario == "mixed_long_short":
         groups = {
             "short": summarize_requests([
-                r for r in engine.request_records if 32 <= r.num_prompt_tokens <= 128
+                r for r in successful
+                if 32 <= r.num_prompt_tokens <= 128
             ]),
             "long": summarize_requests([
-                r for r in engine.request_records if r.num_prompt_tokens == 3072
+                r for r in successful
+                if r.num_prompt_tokens == 3072
             ]),
         }
 
-    complete = request_stats["num_requests"] == len(requests)
+    # 所有请求是否都已经进入终态
+    complete = len(records) == len(requests)
 
+    # 成功请求产生的 Token
+    successful_tokens = request_stats["num_output_tokens"]
+
+    # 失败请求已经产生的 Token
+    failed_tokens = sum(
+        r.num_completion_tokens for r in failed
+    )
+
+    # 所有终态请求产生的 Token
+    total_generated_tokens = successful_tokens + failed_tokens
+
+    # 请求成功率
+    success_rate = (
+        len(successful) / len(requests)
+        if complete and requests
+        else None
+    )
+
+    # 成功请求吞吐量
     throughput = (
-        request_stats["num_output_tokens"] / elapsed
+        successful_tokens / elapsed
         if complete and elapsed > 0
+        else None
+    )
+
+    # 总生成吞吐量
+    raw_throughput = (
+        total_generated_tokens / elapsed
+        if complete and elapsed > 0
+        else None
+    )
+
+    # 重计算量
+    recomputed_tokens = engine.total_recomputed_tokens
+
+    # 重计算比例
+    recompute_ratio = (
+        recomputed_tokens / successful_tokens
+        if complete and successful_tokens > 0
         else None
     )
 
@@ -128,8 +191,10 @@ def measure(engine: LLM, requests: list[Request], args) -> dict:
         "throughput": throughput,
         "steps": step_stats,
         "requests": request_stats,
-        "preemptions": sum(
-            len(s.preempted) for s in engine.step_records
+        "preemptions": (
+            sum(r.num_preemptions for r in records)
+            if complete
+            else sum(len(s.preempted) for s in engine.step_records)
         ),
         "scheduler_policy": engine.scheduler.scheduler_policy,
         "mixed_token_budget": engine.scheduler.mixed_token_budget,
@@ -137,6 +202,23 @@ def measure(engine: LLM, requests: list[Request], args) -> dict:
         "num_kvcache_blocks": len(
             engine.scheduler.block_manager.blocks
         ),
+        "preemption_policy": engine.scheduler.preemption_policy,
+        "stop_preempted_request": (
+            engine.scheduler.stop_preempted_request
+        ),
+        "terminal_requests": len(records),
+        "success_rate": success_rate,
+
+        "num_failed_requests": len(failed),
+        "num_stopped_preemptions": len(stopped),
+
+        "failed_output_tokens": failed_tokens,
+        "total_generated_tokens": total_generated_tokens,
+
+        "raw_throughput": raw_throughput,
+
+        "recomputed_tokens": recomputed_tokens,
+        "recompute_ratio": recompute_ratio,
     }
 
 
@@ -189,6 +271,22 @@ def main():
     parser.add_argument("--deadline-aware", action="store_true")
     parser.add_argument("--dynamic-budget", action="store_true")
     parser.add_argument("--enforce-eager", action="store_true", help="Disable all CUDA graphs")
+    parser.add_argument(
+        "--preemption-policy",
+        choices=["tail", "longest"],
+        default="longest",
+    )
+
+    parser.add_argument(
+        "--stop-preempted-request",
+        action="store_true",
+    )
+
+    parser.add_argument(
+        "--kv-blocks-override",
+        type=int,
+        default=None,
+    )
 
 
     args = parser.parse_args()
@@ -214,6 +312,9 @@ def main():
 
         scheduler_policy=args.scheduler_policy,
         mixed_token_budget=args.mixed_token_budget,
+        preemption_policy=args.preemption_policy,
+        stop_preempted_request=args.stop_preempted_request,
+        kv_blocks_override=args.kv_blocks_override,
     )
 
     warmup(engine)
@@ -226,6 +327,8 @@ def main():
     report["dynamic_budget"] = args.dynamic_budget
     report["latency_profile"] = args.latency_profile
     report["deadline_aware"] = args.deadline_aware
+    print(f"Preemption policy: {args.preemption_policy}")
+    print(f"Stop preempted: {args.stop_preempted_request}")
     print(format_report(report))
 
     if args.json:

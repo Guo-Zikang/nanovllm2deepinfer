@@ -187,6 +187,18 @@ class Scheduler:
                          if getattr(config, "deadline_aware", False) else None)
         self.decision = None
         self.predicted_ms = None
+        self.preemption_policy = getattr(
+            config,
+            "preemption_policy",
+            "longest",
+        )
+
+        self.stop_preempted_request = getattr(
+            config,
+            "stop_preempted_request",
+            False,
+        )
+        self.recomputed_tokens = 0
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -248,6 +260,50 @@ class Scheduler:
         raise ValueError(
             f"Unknown scheduler policy: {self.scheduler_policy}"
         )
+
+    def _decode(self, limit: int) -> list[Sequence]:
+        # 按已生成的 Token 数升序排列
+        if self.preemption_policy == "longest":
+            pending = deque(
+                sorted(
+                    self.running,
+                    key=lambda seq: seq.num_completion_tokens,
+                )
+            )
+        else:
+            pending = self.running
+
+        scheduled = []
+
+        while pending and len(scheduled) < limit:
+            # 优先调度输出最短的请求
+            seq = pending.popleft()
+
+            while not self.block_manager.can_append(seq):
+                # 只剩自己，仍然无法分配
+                if not pending:
+                    self.preempt(seq)
+                    break
+
+                # 抢占输出最长的请求
+                self.preempt(pending.pop())
+
+            else:
+                seq.num_scheduled_tokens = 1
+                seq.is_prefill = False
+
+                self.block_manager.may_append(seq)
+                scheduled.append(seq)
+
+        # 保留未调度的请求和已调度的请求
+        if self.preemption_policy == "tail":
+            pending.extendleft(reversed(scheduled))
+        else:
+            pending.extend(scheduled)
+
+        self.running = pending
+
+        return scheduled
 
     def _schedule_alternate(self) -> BatchPlan:
         scheduled_seqs = []
@@ -322,25 +378,10 @@ class Scheduler:
             )
 
         # Decode
-        while self.running and len(scheduled_seqs) < self.max_num_seqs:
-            seq = self.running.popleft()
+        scheduled_seqs = self._decode(self.max_num_seqs)
 
-            while not self.block_manager.can_append(seq):
-                if self.running:
-                    self.preempt(self.running.pop())
-                else:
-                    self.preempt(seq)
-                    break
-            else:
-                seq.num_scheduled_tokens = 1
-                seq.is_prefill = False
-                self.block_manager.may_append(seq)
-                scheduled_seqs.append(seq)
-
-        assert scheduled_seqs
-
-        self.running.extendleft(reversed(scheduled_seqs))
-        self.decode_step += 1
+        if scheduled_seqs:
+            self.decode_step += 1
 
         return BatchPlan(
             seqs=scheduled_seqs,
@@ -367,36 +408,17 @@ class Scheduler:
         # Phase 1: 优先调度 Decode
         # ========================================
 
-        while (
-            self.running
-            and remaining > 0
-            and len(scheduled_seqs) < self.max_num_seqs
-        ):
-            seq = self.running.popleft()
+        scheduled_seqs = self._decode(
+            min(remaining, self.max_num_seqs)
+        )
 
-            while not self.block_manager.can_append(seq):
-                if self.running:
-                    self.preempt(self.running.pop())
-                else:
-                    self.preempt(seq)
-                    break
-            else:
-                seq.num_scheduled_tokens = 1
-                seq.is_prefill = False
-
-                self.block_manager.may_append(seq)
-
-                scheduled_seqs.append(seq)
-                remaining -= 1
-
-        # 恢复已调度的 Decode 请求
-        self.running.extendleft(reversed(scheduled_seqs))
-
-        # 固定 Decode 请求数量
         n_decode = len(scheduled_seqs)
+        remaining -= n_decode
 
         # 判断本轮是否发生抢占
-        did_preempt = len(self.preempted) > num_preempted_before
+        did_preempt = (
+            len(self.preempted) > num_preempted_before
+        )
 
         # ========================================
         # Phase 2: 恢复未完成的 Chunked Prefill
@@ -498,12 +520,26 @@ class Scheduler:
         return plan.seqs, plan.use_varlen
 
     def preempt(self, seq: Sequence):
-        seq.status = SequenceStatus.WAITING
-        seq.is_prefill = True
-        self.block_manager.deallocate(seq)
-        self.waiting.appendleft(seq)
+        # 1. 记录抢占信息
         seq.num_preemptions += 1
         self.preempted.append(seq.seq_id)
+
+        # 2. 立即释放 KV Cache
+        self.block_manager.deallocate(seq)
+
+        # 3. Stop 模式
+        if self.stop_preempted_request:
+            seq.status = SequenceStatus.FINISHED_PREEMPTED
+            self.finished.append(seq)
+            return
+
+        # 4. 记录需要重计算的 Token 数量
+        self.recomputed_tokens += seq.num_tokens
+
+        # 5. Recompute 模式
+        seq.reset_for_recompute()
+        seq.status = SequenceStatus.WAITING
+        self.waiting.appendleft(seq)
 
     def postprocess(
         self,
