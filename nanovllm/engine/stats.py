@@ -43,6 +43,10 @@ class StepRecord:
     predicted_ms: float | None = None
     deadline_decision: dict | None = None
 
+    # CPU 时间线
+    start_time: float = 0.0
+    runner_start_time: float = 0.0
+
     @property
     def gpu_busy(self) -> float:
         if self.wall <= 0:

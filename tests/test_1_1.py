@@ -175,12 +175,12 @@ class TestGPU:
 
         # Force a single allocation failure independent of available VRAM.
         bm = engine.scheduler.block_manager
-        original = bm.can_append
+        original = bm.try_append
         def fail_once(seq):
-            monkeypatch.setattr(bm, "can_append", original)
+            monkeypatch.setattr(bm, "try_append", original)
             return False
 
-        monkeypatch.setattr(bm, "can_append", fail_once)
+        monkeypatch.setattr(bm, "try_append", fail_once)
         drive(engine, [Request(0, [11], 3), Request(0, [12], 3)])
         victims = [i for s in engine.step_records for i in s.preempted]
         assert len(victims) == 1

@@ -114,17 +114,16 @@ class BlockManager:
         seq.num_cached_tokens = 0
         seq.block_table.clear()
 
-    def can_append(self, seq: Sequence) -> bool:
+    def try_append(self, seq: Sequence) -> bool:
+        """Ensure capacity for one decode step. Failure leaves the block table unchanged."""
         missing = seq.num_blocks - len(seq.block_table)
-
-        assert missing in (0, 1)
-
-        return len(self.free_block_ids) >= missing
-
-
-    def may_append(self, seq: Sequence):
-        if len(seq.block_table) < seq.num_blocks:
-            seq.block_table.append(self._allocate_block())
+        if missing == 0:
+            return True
+        assert missing == 1
+        if not self.free_block_ids:
+            return False
+        seq.block_table.append(self._allocate_block())
+        return True
 
     def hash_blocks(self, seq: Sequence):
         start = seq.num_cached_tokens // self.block_size

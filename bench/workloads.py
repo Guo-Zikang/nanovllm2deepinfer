@@ -228,6 +228,24 @@ def parallel_sampling_fork_2049(
 
     return requests
 
+def gc_churn(seed: int = 0) -> list[Request]:
+    rng = Random(seed)
+    requests = []
+
+    for step in range(0, 1000, 10):
+        for _ in range(32):
+            requests.append(
+                Request(
+                    arrival_step=step,
+                    prompt_token_ids=random_prompt(
+                        rng, 16, 32
+                    ),
+                    max_tokens=rng.randint(64, 128),
+                )
+            )
+
+    return requests
+
 SCENARIOS = {
     "steady_decode": steady_decode,
     "mixed_long_short": mixed_long_short,
@@ -241,4 +259,5 @@ SCENARIOS = {
     "parallel_sampling_fork": parallel_sampling_fork,
     "parallel_sampling_fork_2049":
         parallel_sampling_fork_2049,
+    "gc_churn": gc_churn,
 }

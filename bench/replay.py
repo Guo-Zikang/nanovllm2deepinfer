@@ -100,7 +100,6 @@ def dump_lines(path, items):
 def replay(engine, path, out, args, policy, *, dynamic=False, budget=None, profile=None, deadline=False, allow_urgent=True):
     import torch
     from nanovllm import SamplingParams
-    from nanovllm.engine.scheduler import Scheduler
 
     rows, digest = load_trace(path, args.duration)
     cfg = copy(engine.model_runner.config)
@@ -110,7 +109,7 @@ def replay(engine, path, out, args, policy, *, dynamic=False, budget=None, profi
     cfg.deadline_aware = deadline
     if budget is not None:
         cfg.mixed_token_budget = budget
-    engine.scheduler = Scheduler(cfg)
+    engine.reset_scheduler(cfg)
     if deadline:
         engine.scheduler.deadline.allow_urgent = allow_urgent
     engine.request_records.clear()

@@ -1,3 +1,4 @@
+import os
 import atexit
 from dataclasses import fields
 from time import perf_counter
@@ -32,16 +33,63 @@ class LLMEngine:
         self.model_runner = ModelRunner(config, 0, self.events)
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
-        self.scheduler = Scheduler(config)
+
+        self.metadata_mode = os.getenv(
+            "METADATA_MODE",
+            "direct",
+        )
+
+        if self.metadata_mode not in (
+            "direct",
+            "new",
+            "pool",
+            "double_pool",
+        ):
+            raise ValueError(
+                f"Unknown metadata mode: {self.metadata_mode}"
+            )
+
+        if (
+            self.metadata_mode != "direct"
+            and not self.model_runner.use_packed_decode
+        ):
+            raise ValueError(
+                "Metadata mode requires PACKED_DECODE=1 "
+                "and tensor_parallel_size=1"
+            )
+
+        self.metadata_overlap = (
+            self.metadata_mode == "double_pool"
+            and os.getenv("METADATA_OVERLAP", "0") == "1"
+        )
+        self.reset_scheduler(config)
+        print(f"Metadata mode: {self.metadata_mode}")
+        print(f"Metadata overlap: {self.metadata_overlap}")
+
         atexit.register(self.exit)
         self.step_records = []
         self.request_records = []
         self.trace = None
         self.total_recomputed_tokens = 0
 
+    def reset_scheduler(self, config: Config):
+        """Replace the scheduler and rebind its metadata release callback together."""
+        self.scheduler = Scheduler(
+            config,
+            metadata_mode=self.metadata_mode,
+        )
+
+        self.pre_sync_callback = (
+            self.scheduler.release_metadata if self.metadata_overlap else None
+        )
+
     def exit(self):
+        if self.metadata_mode == "double_pool":
+            self.scheduler.flush_metadata()
+
         self.model_runner.call("exit")
         del self.model_runner
+
         for p in self.ps:
             p.join()
 
@@ -56,6 +104,24 @@ class LLMEngine:
         return seq.seq_id
 
     def step(self):
+        mode = getattr(self, "metadata_mode", "direct")
+
+        if mode != "double_pool":
+            return self._step()
+
+        try:
+            result = self._step()
+
+            if self.scheduler.is_finished():
+                self.scheduler.flush_metadata()
+
+            return result
+
+        except BaseException:
+            self.scheduler.flush_metadata()
+            raise
+
+    def _step(self):
         t0 = perf_counter()
 
         # 1. 获取完整调度计划
@@ -63,6 +129,20 @@ class LLMEngine:
 
         seqs = plan.seqs
         use_varlen = plan.use_varlen
+
+        metadata = None
+
+        mode = getattr(self, "metadata_mode", "direct")
+
+        if (
+            seqs
+            and not use_varlen
+            and mode != "direct"
+        ):
+            metadata = self.scheduler.build_metadata(
+                plan,
+                use_pool=mode in ("pool", "double_pool"),
+            )
 
         # 取走已经结束的请求
         finished = self.scheduler.finished
@@ -89,23 +169,53 @@ class LLMEngine:
         clone_pairs = self.scheduler.clone_pairs
         self.scheduler.clone_pairs = []
 
-        # 在模型前向之前完成 KV Block 复制
-        if clone_pairs:
-            self.model_runner.call(
-                "clone_blocks",
-                clone_pairs,
-            )
+        try:
+            # 在模型前向之前完成 KV Block 复制
+            if clone_pairs:
+                self.model_runner.call(
+                    "clone_blocks",
+                    clone_pairs,
+                )
 
-        # 2. 执行模型
+            # 2. 执行模型
+            if seqs:
+                if mode == "double_pool":
+                    # Prefill/Mixed 也可能需要归还上一轮 Decode 的池。
+                    token_ids = self.model_runner.call(
+                        "run", seqs, use_varlen, metadata, self.pre_sync_callback
+                    )
+                elif metadata is None:
+                    token_ids = self.model_runner.call(
+                        "run",
+                        seqs,
+                        use_varlen,
+                    )
+                else:
+                    token_ids = self.model_runner.call(
+                        "run",
+                        seqs,
+                        use_varlen,
+                        metadata,
+                    )
+
+                t2 = perf_counter()
+
+        finally:
+            if mode == "pool" and metadata is not None:
+                self.scheduler.release_metadata()
+
+        if mode == "double_pool":
+            # 空调度步没有调用 run，仍需清理上一轮。
+            if not seqs or self.pre_sync_callback is None:
+                self.scheduler.release_metadata()
+
+            # 当前轮使用了 Metadata，登记并切换对象池
+            if metadata is not None:
+                self.scheduler.defer_metadata()
+
+        metadata = None
+
         if seqs:
-            token_ids = self.model_runner.call(
-                "run",
-                seqs,
-                use_varlen,
-            )
-
-            t2 = perf_counter()
-
             # 3. 后处理
             output_tokens = self.scheduler.postprocess(
                 seqs,
@@ -127,6 +237,8 @@ class LLMEngine:
 
             # 5. 记录本步性能信息
             record = StepRecord(
+                start_time=t0,
+
                 is_prefill=plan.kind == "prefill",
                 kind=plan.kind,
 

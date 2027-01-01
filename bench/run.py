@@ -17,6 +17,7 @@ from bench.metrics import (
     format_report,
 )
 from bench.trace import TraceWriter
+from bench.gc_probe import GCProbe
 
 
 def drive(
@@ -91,11 +92,22 @@ def measure(engine: LLM, requests: list[Request], args) -> dict:
     with trace as writer:
         engine.trace = writer
 
+        probe = GCProbe() if getattr(args, "gc_probe", False) else None
+
         try:
             with profiler.profile():
-                elapsed = drive(engine, requests, args.num_steps)
+                with probe if probe is not None else nullcontext():
+                    elapsed = drive(engine, requests, args.num_steps)
         finally:
             engine.trace = None
+
+        if probe is not None:
+            probe.report(elapsed)
+            probe.report_steps(engine.step_records)
+            probe.report_tbt(
+                engine.request_records,
+                engine.step_records,
+            )
 
     records = engine.request_records
 
@@ -312,6 +324,7 @@ def main():
         type=int,
         default=None,
     )
+    parser.add_argument("--gc-probe", action="store_true")
 
 
     args = parser.parse_args()

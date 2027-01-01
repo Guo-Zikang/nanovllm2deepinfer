@@ -1,4 +1,6 @@
+import os
 import pickle
+from collections.abc import Callable
 import torch
 import torch.distributed as dist
 from multiprocessing.synchronize import Event
@@ -11,6 +13,11 @@ from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
+from nanovllm.engine.input_buffer import (
+    InputBuffer,
+    PackedDecodeBuffer,
+)
+from nanovllm.engine.metadata import SequenceMetadata
 
 
 class ModelRunner:
@@ -39,6 +46,7 @@ class ModelRunner:
         self.last_timing = {}
         self.use_varlen_graphs = not self.enforce_eager and self.world_size == 1
         self.varlen_graphs = None
+        self.allocate_input_buffers()
         self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
@@ -173,6 +181,58 @@ class ModelRunner:
                 module.v_cache = self.kv_cache[1, layer_id]
                 layer_id += 1
 
+    def allocate_input_buffers(self):
+        config = self.config
+
+        max_seqs = config.max_num_seqs
+        max_tokens = max(
+            config.max_num_batched_tokens,
+            config.max_num_seqs,
+        )
+
+        max_blocks = (
+            config.max_model_len + self.block_size - 1
+        ) // self.block_size
+
+        self.input_ids_buf = InputBuffer(
+            (max_tokens,), torch.int64
+        )
+
+        self.positions_buf = InputBuffer(
+            (max_tokens,), torch.int64
+        )
+
+        self.slot_mapping_buf = InputBuffer(
+            (max_tokens,), torch.int32
+        )
+
+        self.context_lens_buf = InputBuffer(
+            (max_seqs,), torch.int32
+        )
+
+        self.temperatures_buf = InputBuffer(
+            (max_seqs,), torch.float32
+        )
+
+        self.block_tables_buf = InputBuffer(
+            (max_seqs * max_blocks,), torch.int32
+        )
+        self.use_packed_decode = (
+            os.getenv("PACKED_DECODE", "0") == "1"
+            and self.world_size == 1
+        )
+
+        self.graph_direct_input = (
+            os.getenv("GRAPH_DIRECT_INPUT", "0") == "1"
+            and self.use_packed_decode
+            and not self.enforce_eager
+        )
+        if self.use_packed_decode:
+            self.packed_decode_buf = PackedDecodeBuffer(
+                max_seqs=max_seqs,
+                max_blocks=max_blocks,
+            )
+
     @torch.inference_mode()
     def clone_blocks(
         self,
@@ -187,11 +247,37 @@ class ModelRunner:
             self.kv_cache[:, :, list(src)]
         )
 
-    def prepare_block_tables(self, seqs: list[Sequence]):
-        max_len = max(len(seq.block_table) for seq in seqs)
-        block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
-        block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        return block_tables
+    def prepare_block_tables(
+        self,
+        seqs: list[Sequence],
+    ):
+        bs = len(seqs)
+
+        max_len = max(
+            len(seq.block_table) for seq in seqs
+        )
+
+        num_elements = bs * max_len
+
+        buf = self.block_tables_buf
+
+        # 根据实际需要重新解释一维内存
+        tables = buf.np[:num_elements].reshape(
+            bs, max_len
+        )
+
+        # 初始化有效区域的 Padding
+        tables.fill(-1)
+
+        # 写入各请求的物理 Block ID
+        for i, seq in enumerate(seqs):
+            n = len(seq.block_table)
+            tables[i, :n] = seq.block_table
+
+        # 仅传输实际使用的连续区域
+        return buf.upload(num_elements).view(
+            bs, max_len
+        )
 
     def prepare_prefill(self, seqs: list[Sequence]):
         input_ids = []
@@ -240,28 +326,145 @@ class ModelRunner:
         set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
         return input_ids, positions
 
-    def prepare_decode(self, seqs: list[Sequence]):
-        input_ids = []
-        positions = []
-        slot_mapping = []
-        context_lens = []
-        for seq in seqs:
-            input_ids.append(seq.last_token)
-            positions.append(len(seq) - 1)
-            context_lens.append(len(seq))
-            slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens  - 1)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
-        slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        context_lens = torch.tensor(context_lens, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        block_tables = self.prepare_block_tables(seqs)
-        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
-        return input_ids, positions
+    def prepare_decode(
+        self,
+        seqs: list[Sequence],
+    ):
+        bs = len(seqs)
 
-    def prepare_sample(self, seqs: list[Sequence]):
-        temperatures = [seq.temperature for seq in seqs]
-        temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
-        return temperatures
+        assert bs <= self.config.max_num_seqs
+
+        input_ids = self.input_ids_buf.np
+        positions = self.positions_buf.np
+        slot_mapping = self.slot_mapping_buf.np
+        context_lens = self.context_lens_buf.np
+
+        block_size = self.block_size
+
+        for i, seq in enumerate(seqs):
+            seq_len = len(seq)
+
+            input_ids[i] = seq.last_token
+            positions[i] = seq_len - 1
+            context_lens[i] = seq_len
+
+            slot_mapping[i] = (
+                seq.block_table[-1] * block_size
+                + (seq_len - 1) % block_size
+            )
+
+        input_ids_gpu = self.input_ids_buf.upload(bs)
+        positions_gpu = self.positions_buf.upload(bs)
+
+        slot_mapping_gpu = self.slot_mapping_buf.upload(bs)
+        context_lens_gpu = self.context_lens_buf.upload(bs)
+
+        block_tables = self.prepare_block_tables(seqs)
+
+        set_context(
+            False,
+            slot_mapping=slot_mapping_gpu,
+            context_lens=context_lens_gpu,
+            block_tables=block_tables,
+        )
+
+        return input_ids_gpu, positions_gpu
+
+    def prepare_packed_decode(
+        self,
+        seqs: list[Sequence],
+        metadata: list[SequenceMetadata] | None = None,
+    ):
+        bs = len(seqs)
+
+        buf = self.packed_decode_buf
+        block_size = self.block_size
+
+        if metadata is not None:
+            assert len(metadata) == bs
+
+        # Larger batches use eager execution and keep the compact A2 layout.
+        if self.graph_direct_input and bs <= self.graph_bs[-1]:
+            buf.prepare_graph(bs, self._decode_bucket(bs))
+        else:
+            max_blocks = max(len(seq.block_table) for seq in seqs)
+            buf.prepare(bs, max_blocks)
+            buf.block_tables.fill(-1)
+
+        if metadata is None:
+            # Direct 模式
+            for i, seq in enumerate(seqs):
+                seq_len = len(seq)
+
+                buf.input_ids[i] = seq.last_token
+                buf.positions[i] = seq_len - 1
+                buf.context_lens[i] = seq_len
+                buf.temperatures[i] = seq.temperature
+
+                buf.slot_mapping[i] = (
+                    seq.block_table[-1] * block_size
+                    + (seq_len - 1) % block_size
+                )
+
+                n = len(seq.block_table)
+                buf.block_tables[i, :n] = seq.block_table
+
+        else:
+            # New / Pool 模式
+            for i, item in enumerate(metadata):
+                seq = item.seq
+                table = seq.block_table
+
+                buf.input_ids[i] = seq.last_token
+                buf.positions[i] = item.start
+                buf.context_lens[i] = item.seqlen_k
+                buf.temperatures[i] = seq.temperature
+
+                buf.slot_mapping[i] = (
+                    table[item.start // block_size] * block_size
+                    + item.start % block_size
+                )
+
+                buf.block_tables[i, :len(table)] = table
+
+        (
+            input_ids,
+            positions,
+            slot_mapping,
+            context_lens,
+            temperatures,
+            block_tables,
+        ) = buf.upload()
+
+        set_context(
+            False,
+            slot_mapping=slot_mapping,
+            context_lens=context_lens,
+            block_tables=block_tables,
+        )
+
+        # The graph consumes padded rows, the LM head and sampler only real rows.
+        if buf.bs != bs:
+            return input_ids[:bs], positions[:bs], temperatures[:bs]
+        return input_ids, positions, temperatures
+
+    def _decode_bucket(self, bs: int) -> int:
+        return next(size for size in self.graph_bs if size >= bs)
+
+    def prepare_sample(
+        self,
+        seqs: list[Sequence],
+    ):
+        bs = len(seqs)
+
+        assert bs <= self.config.max_num_seqs
+
+        temperatures = self.temperatures_buf.np
+
+        for i, seq in enumerate(seqs):
+            temperatures[i] = seq.temperature
+
+        return self.temperatures_buf.upload(bs)
 
     @torch.inference_mode()
     def run_model(
@@ -284,29 +487,54 @@ class ModelRunner:
             )
         else:
             bs = input_ids.size(0)
-            context = get_context()
-            graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
+            graph = self.graphs[self._decode_bucket(bs)]
             graph_vars = self.graph_vars
-            graph_vars["input_ids"][:bs] = input_ids
-            graph_vars["positions"][:bs] = positions
-            graph_vars["slot_mapping"].fill_(-1)
-            graph_vars["slot_mapping"][:bs] = context.slot_mapping
-            graph_vars["context_lens"].zero_()
-            graph_vars["context_lens"][:bs] = context.context_lens
-            graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
+            if not self.graph_direct_input:
+                context = get_context()
+                graph_vars["input_ids"][:bs] = input_ids
+                graph_vars["positions"][:bs] = positions
+                graph_vars["slot_mapping"].fill_(-1)
+                graph_vars["slot_mapping"][:bs] = context.slot_mapping
+                graph_vars["context_lens"].zero_()
+                graph_vars["context_lens"][:bs] = context.context_lens
+                graph_vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
             graph.replay()
             self.used_cuda_graph = True
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
-    def run(self, seqs: list[Sequence], use_varlen: bool) -> list[int]:
+    def run(
+        self,
+        seqs: list[Sequence],
+        use_varlen: bool,
+        metadata: list[SequenceMetadata] | None = None,
+        pre_sync_callback: Callable[[], None] | None = None,
+    ) -> list[int]:
         t0 = perf_counter()
 
-        input_ids, positions = (
-            self.prepare_prefill(seqs)
-            if use_varlen
-            else self.prepare_decode(seqs)
-        )
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
+        if not use_varlen and self.use_packed_decode:
+            # A2：纯 Decode，合并 H2D
+            (
+                input_ids,
+                positions,
+                temperatures,
+            ) = self.prepare_packed_decode(
+                seqs,
+                metadata,
+            )
+
+        else:
+            # Prefill、Mixed Batch 或 A1 Decode
+            input_ids, positions = (
+                self.prepare_prefill(seqs)
+                if use_varlen
+                else self.prepare_decode(seqs)
+            )
+
+            temperatures = (
+                self.prepare_sample(seqs)
+                if self.rank == 0
+                else None
+            )
 
         t1 = perf_counter()
 
@@ -320,11 +548,15 @@ class ModelRunner:
         if self.rank == 0:
             sampled = self.sampler(logits, temperatures)
             self.sample_end.record()
+            # 提交采样后、同步取回结果前，归还上一轮的 CPU 元数据。
+            if pre_sync_callback is not None:
+                pre_sync_callback()
             token_ids = sampled.tolist()
 
             t3 = perf_counter()
 
             self.last_timing = {
+                "runner_start_time": t0,
                 "used_cuda_graph": self.used_cuda_graph,
                 "cpu_prepare": t1 - t0,
                 "cpu_launch": t2 - t1,
@@ -346,11 +578,12 @@ class ModelRunner:
         hf_config = config.hf_config
         max_bs = min(self.config.max_num_seqs, 512)
         max_num_blocks = (config.max_model_len + self.block_size - 1) // self.block_size
-        input_ids = torch.zeros(max_bs, dtype=torch.int64)
-        positions = torch.zeros(max_bs, dtype=torch.int64)
-        slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
-        context_lens = torch.zeros(max_bs, dtype=torch.int32)
-        block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
+        if not self.graph_direct_input:
+            input_ids = torch.zeros(max_bs, dtype=torch.int64)
+            positions = torch.zeros(max_bs, dtype=torch.int64)
+            slot_mapping = torch.zeros(max_bs, dtype=torch.int32)
+            context_lens = torch.zeros(max_bs, dtype=torch.int32)
+            block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
         self.graph_bs = sorted({min(b, max_bs) for b in [1, 2, 4, 8, max_bs, *range(16, max_bs, 16)]})
         self.graphs = {}
@@ -358,6 +591,11 @@ class ModelRunner:
 
         for bs in reversed(self.graph_bs):
             graph = torch.cuda.CUDAGraph()
+            if self.graph_direct_input:
+                # Each graph captures different offsets in the same long-lived storage.
+                input_ids, positions, slot_mapping, context_lens, _, block_tables = (
+                    self.packed_decode_buf.prepare_capture(bs)
+                )
             set_context(False, slot_mapping=slot_mapping[:bs], context_lens=context_lens[:bs], block_tables=block_tables[:bs])
             outputs[:bs] = self.model(input_ids[:bs], positions[:bs])    # warmup
             with torch.cuda.graph(graph, self.graph_pool):
@@ -368,11 +606,12 @@ class ModelRunner:
             torch.cuda.synchronize()
             reset_context()
 
-        self.graph_vars = dict(
-            input_ids=input_ids,
-            positions=positions,
-            slot_mapping=slot_mapping,
-            context_lens=context_lens,
-            block_tables=block_tables,
-            outputs=outputs,
-        )
+        self.graph_vars = {"outputs": outputs}
+        if not self.graph_direct_input:
+            self.graph_vars.update(
+                input_ids=input_ids,
+                positions=positions,
+                slot_mapping=slot_mapping,
+                context_lens=context_lens,
+                block_tables=block_tables,
+            )

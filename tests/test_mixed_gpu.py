@@ -24,7 +24,7 @@ class TestMixedGPU(unittest.TestCase):
         forced = 77
 
         def capture(last):
-            engine.scheduler = Scheduler(runner.config)
+            engine.reset_scheduler(runner.config)
             engine.step_records.clear()
             rows = []
 
@@ -34,15 +34,38 @@ class TestMixedGPU(unittest.TestCase):
 
             original = runner.sampler
             runner.sampler = teacher
+            seq_ids = []
+
             try:
-                engine.add_request(a, SamplingParams(max_tokens=4, ignore_eos=True))
+                seq_ids.append(
+                    engine.add_request(
+                        a,
+                        SamplingParams(
+                            max_tokens=4,
+                            ignore_eos=True,
+                        ),
+                    )
+                )
+
                 engine.step()
+
                 for ids, limit in [(b, 3), (last, 2)]:
-                    engine.add_request(ids, SamplingParams(max_tokens=limit, ignore_eos=True))
+                    seq_ids.append(
+                        engine.add_request(
+                            ids,
+                            SamplingParams(
+                                max_tokens=limit,
+                                ignore_eos=True,
+                            ),
+                        )
+                    )
+
                 for _ in range(6):
                     if engine.is_finished():
                         break
+
                     engine.step()
+
             finally:
                 runner.sampler = original
             self.assertTrue(engine.is_finished())
@@ -52,7 +75,37 @@ class TestMixedGPU(unittest.TestCase):
                 ("mixed", 2, 257, 3), ("decode", 3, 0, 3)])
             self.assertFalse(engine.scheduler.block_manager.used_block_ids)
             self.assertEqual(len(rows), 4)
-            return rows
+
+            # 按照原始请求顺序对齐 logits
+            aligned_rows = []
+
+            for record, logits in zip(engine.step_records, rows):
+                # 当前 Batch 中 seq_id 到 logits 行号的映射
+                row_map = {
+                    seq_id: i
+                    for i, seq_id in enumerate(record.seq_ids)
+                }
+
+                # 第一步只有 A，后续三步都有 A、B、C
+                expected_ids = (
+                    seq_ids[:1]
+                    if record.kind == "prefill"
+                    else seq_ids
+                )
+
+                self.assertCountEqual(
+                    record.seq_ids,
+                    expected_ids,
+                )
+
+                indices = [
+                    row_map[seq_id]
+                    for seq_id in expected_ids
+                ]
+
+                aligned_rows.append(logits[indices])
+
+            return aligned_rows
 
         def reference(ids):
             # Rebuild the entire prefix without sharing any cached history.

@@ -77,6 +77,40 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(self.drain(), [(q.seq_id, [], "abort")])
         self.assertFalse(self.engine.step_records)
 
+    def test_only_dirty_queues_are_scanned_once(self):
+        active = self.add(10, limit=4)
+        self.engine.step()
+        waiting = [self.add(10, token=i) for i in (6, 7, 8)]
+        with patch.object(self.s, "_drain_finished", wraps=self.s._drain_finished) as drain:
+            self.s._remove_finished()
+            drain.assert_not_called()
+            self.s.abort([waiting[1].seq_id])
+            self.s._remove_finished()
+            self.s._remove_finished()
+            drain.assert_called_once()
+            self.assertIs(drain.call_args.args[0], self.s.waiting)
+        self.assertEqual(list(self.s.running), [active])
+        self.assertEqual(list(self.s.waiting), [waiting[0], waiting[2]])
+        self.assertEqual(self.s.finished, [waiting[1]])
+        self.assertEqual(len(self.drain()), 4)
+
+    def test_consecutive_aborts_preserve_completion_order_and_release_fork(self):
+        parent = self.add(10, limit=4)
+        self.engine.step()
+        child = self.s.fork(parent)
+        rejected = self.add(1536)
+        waiting = self.add(10)
+        self.s.abort([child.seq_id, waiting.seq_id])
+        self.s.abort([parent.seq_id])
+        self.s.abort([parent.seq_id])
+        outputs = self.drain()
+        self.assertEqual([sid for sid, _, _ in outputs], [
+            parent.seq_id, rejected.seq_id, waiting.seq_id, child.seq_id,
+        ])
+        self.assertEqual([reason for _, _, reason in outputs], [
+            "abort", "prompt_length_exceeded", "abort", "abort",
+        ])
+
     def test_abort_running(self):
         q = self.add(300)
         self.engine.step()

@@ -6,7 +6,6 @@ from unittest.mock import patch
 import torch
 
 from nanovllm import LLM, SamplingParams
-from nanovllm.engine.scheduler import Scheduler
 
 
 @torch.inference_mode()
@@ -18,7 +17,7 @@ def test_padded_graph():
     graphs = runner.varlen_graphs
 
     def run(length, enabled):
-        engine.scheduler = Scheduler(runner.config)
+        engine.reset_scheduler(runner.config)
         rng = Random(length)
         rows = []
         def add(n):
@@ -46,7 +45,7 @@ def test_padded_graph():
         return rows
 
     def prefill(length, enabled):
-        engine.scheduler = Scheduler(runner.config)
+        engine.reset_scheduler(runner.config)
         engine.step_records.clear()
         rows = []
         def teacher(logits, temperatures):

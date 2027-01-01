@@ -8,6 +8,11 @@ from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager, AllocStatus
 from nanovllm.sampling_params import SamplingParams
+from nanovllm.engine.metadata import (
+    SequenceMetadata,
+    SequenceMetadataPool,
+    DoubleBufferedMetadataPool,
+)
 
 
 @dataclass
@@ -163,8 +168,24 @@ class DeadlineBudget:
 
 class Scheduler:
 
-    def __init__(self, config: Config):
+    def __init__(
+        self,
+        config: Config,
+        metadata_mode: str = "direct",
+    ):
         self.max_num_seqs = config.max_num_seqs
+
+        self.double_pool = None
+
+        if metadata_mode == "double_pool":
+            self.double_pool = DoubleBufferedMetadataPool(
+                self.max_num_seqs
+            )
+            self.metadata_pool = None
+        else:
+            self.metadata_pool = SequenceMetadataPool(
+                self.max_num_seqs
+            )
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.max_model_len = config.max_model_len
         self.eos = config.eos
@@ -201,6 +222,11 @@ class Scheduler:
         )
         self.recomputed_tokens = 0
         self.prompted: deque[Sequence] = deque()
+        # Only terminal requests still in a queue need a cleanup pass.
+        self._running_dirty = False
+        self._waiting_dirty = False
+        self._prompted_dirty = False
+        self._needs_decode_sort = False
 
         self.clone_pairs: list[tuple[int, int]] = []
 
@@ -214,20 +240,90 @@ class Scheduler:
     def add(self, seq: Sequence):
         if seq.num_prompt_tokens > self.max_model_len - 1:
             seq.status = SequenceStatus.FINISHED_IGNORED
-
+        if seq.is_finished:
+            self._waiting_dirty = True
         self.waiting.append(seq)
 
     def abort(self, seq_ids: list[int]):
         seq_ids = set(seq_ids)
 
-        for queue in (
-            self.waiting,
-            self.running,
-            self.prompted,
-        ):
+        def mark_aborted(queue: deque[Sequence]) -> bool:
+            changed = False
             for seq in queue:
                 if seq.seq_id in seq_ids and not seq.is_finished:
                     seq.status = SequenceStatus.FINISHED_ABORTED
+                    changed = True
+            return changed
+
+        self._waiting_dirty |= mark_aborted(self.waiting)
+        self._running_dirty |= mark_aborted(self.running)
+        self._prompted_dirty |= mark_aborted(self.prompted)
+
+    def build_metadata(
+        self,
+        plan: BatchPlan,
+        use_pool: bool = True,
+    ) -> list[SequenceMetadata]:
+
+        pool = (
+            self.double_pool.current
+            if self.double_pool is not None
+            else self.metadata_pool
+        )
+
+        if pool.num_used != 0:
+            raise RuntimeError(
+                "Previous metadata has not been released"
+            )
+
+        assert len(plan.seqs) == len(plan.q_lens)
+
+        metadata = []
+
+        try:
+            for i, seq in enumerate(plan.seqs):
+                seqlen_q = plan.q_lens[i]
+                is_prefill = i >= plan.n_decode
+
+                if use_pool:
+                    item = pool.acquire(
+                        seq,
+                        seqlen_q,
+                        is_prefill,
+                    )
+                else:
+                    item = SequenceMetadata()
+
+                    item.bind(
+                        seq,
+                        seqlen_q,
+                        is_prefill,
+                    )
+
+                metadata.append(item)
+
+        except Exception:
+            if use_pool:
+                pool.release_all()
+            raise
+
+        return metadata
+
+    def release_metadata(self):
+        if self.double_pool is not None:
+            self.double_pool.release_pending()
+        else:
+            self.metadata_pool.release_all()
+
+    def defer_metadata(self):
+        if self.double_pool is not None:
+            self.double_pool.defer()
+
+    def flush_metadata(self):
+        if self.double_pool is not None:
+            self.double_pool.flush()
+        else:
+            self.metadata_pool.release_all()
 
     def _want_prefill(self) -> bool:
         # 没有等待中的请求
@@ -250,19 +346,25 @@ class Scheduler:
 
         return kv_usage <= self.prefill_watermark
 
-    def _remove_finished(self) -> None:
-        for queue in (
-            self.running,
-            self.waiting,
-            self.prompted,
-        ):
-            for _ in range(len(queue)):
-                seq = queue.popleft()
+    def _drain_finished(self, queue: deque[Sequence]) -> None:
+        for _ in range(len(queue)):
+            seq = queue.popleft()
+            if seq.is_finished:
+                self.finished.append(seq)
+            else:
+                queue.append(seq)
 
-                if seq.is_finished:
-                    self.finished.append(seq)
-                else:
-                    queue.append(seq)
+    def _remove_finished(self) -> None:
+        # Preserve the original completion order across queues and within each queue.
+        if self._running_dirty:
+            self._drain_finished(self.running)
+            self._running_dirty = False
+        if self._waiting_dirty:
+            self._drain_finished(self.waiting)
+            self._waiting_dirty = False
+        if self._prompted_dirty:
+            self._drain_finished(self.prompted)
+            self._prompted_dirty = False
 
     def schedule_plan(self) -> BatchPlan:
         self._remove_finished()
@@ -292,6 +394,11 @@ class Scheduler:
                 self.preempt(self.prompted.pop())
 
         return plan
+
+    def _admit_running(self, seq: Sequence) -> None:
+        seq.status = SequenceStatus.RUNNING
+        self.running.append(seq)
+        self._needs_decode_sort = True
 
     def _admit_prompted(self):
         bm = self.block_manager
@@ -329,20 +436,18 @@ class Scheduler:
 
             self.prompted.popleft()
 
-            child.status = SequenceStatus.RUNNING
-            self.running.append(child)
+            self._admit_running(child)
 
     def _decode(self, limit: int) -> list[Sequence]:
-        # 按已生成的 Token 数升序排列
-        if self.preemption_policy == "longest":
+        # 全批 Decode 时每个存活请求都增加一个 Token，相对顺序不变。
+        pending = self.running
+        if self.preemption_policy == "longest" and self._needs_decode_sort:
             pending = deque(
                 sorted(
-                    self.running,
+                    pending,
                     key=lambda seq: seq.num_completion_tokens,
                 )
             )
-        else:
-            pending = self.running
 
         scheduled = []
 
@@ -350,7 +455,7 @@ class Scheduler:
             # 优先调度输出最短的请求
             seq = pending.popleft()
 
-            while not self.block_manager.can_append(seq):
+            while not self.block_manager.try_append(seq):
                 # 只剩自己，仍然无法分配
                 if not pending:
                     self.preempt(seq)
@@ -363,13 +468,15 @@ class Scheduler:
                 seq.num_scheduled_tokens = 1
                 seq.is_prefill = False
 
-                self.block_manager.may_append(seq)
                 scheduled.append(seq)
 
         # 保留未调度的请求和已调度的请求
         if self.preemption_policy == "tail":
             pending.extendleft(reversed(scheduled))
+            self._needs_decode_sort = True
         else:
+            # 预算不足时，未调度的请求留在队首，下一步需重新比较长度。
+            self._needs_decode_sort = bool(pending)
             pending.extend(scheduled)
 
         self.running = pending
@@ -423,9 +530,8 @@ class Scheduler:
                 break
 
             # Prefill 完整完成
-            seq.status = SequenceStatus.RUNNING
             self.waiting.popleft()
-            self.running.append(seq)
+            self._admit_running(seq)
 
         # Prefill 成功
         if scheduled_seqs:
@@ -574,9 +680,8 @@ class Scheduler:
                 break
 
             # Prefill 完整完成
-            seq.status = SequenceStatus.RUNNING
             self.waiting.popleft()
-            self.running.append(seq)
+            self._admit_running(seq)
 
         # ========================================
         # 返回调度计划
@@ -700,11 +805,13 @@ class Scheduler:
             # 判断结束条件
             if not seq.ignore_eos and token_id == self.eos:
                 seq.status = SequenceStatus.FINISHED_STOPPED
+                self._running_dirty = True
 
             elif (
                 seq.num_completion_tokens >= seq.max_tokens
                 or seq.num_tokens >= self.max_model_len
             ):
                 seq.status = SequenceStatus.FINISHED_LENGTH_CAPPED
+                self._running_dirty = True
 
         return output_tokens

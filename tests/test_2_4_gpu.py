@@ -97,13 +97,12 @@ class TestForkGPU(unittest.TestCase):
         import torch
 
         from nanovllm import SamplingParams
-        from nanovllm.engine.scheduler import Scheduler
 
         engine = self.engine
         runner = self.runner
 
         # 重置调度器，消除前一次实验的逻辑 KV 映射
-        engine.scheduler = Scheduler(runner.config)
+        engine.reset_scheduler(runner.config)
         engine.step_records.clear()
         engine.request_records.clear()
         engine.total_recomputed_tokens = 0
@@ -136,9 +135,9 @@ class TestForkGPU(unittest.TestCase):
 
         active_seqs = []
 
-        def wrapped_run(seqs, use_varlen):
+        def wrapped_run(seqs, *args, **kwargs):
             active_seqs[:] = seqs
-            return original_run(seqs, use_varlen)
+            return original_run(seqs, *args, **kwargs)
 
         def capture_sampler(logits, temperatures):
             self.assertEqual(

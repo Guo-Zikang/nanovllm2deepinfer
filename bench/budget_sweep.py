@@ -9,7 +9,6 @@ import torch
 
 from bench.run import LLM, measure, warmup
 from bench.workloads import mixed_long_short
-from nanovllm.engine.scheduler import Scheduler
 
 
 def main():
@@ -33,7 +32,7 @@ def main():
     rows = []
     for i in range(3):
         # Avoid reusing cached prefixes from a previous repetition.
-        engine.scheduler = Scheduler(engine.model_runner.config)
+        engine.reset_scheduler(engine.model_runner.config)
         engine.step_records.clear()
         engine.request_records.clear()
         torch.manual_seed(42)

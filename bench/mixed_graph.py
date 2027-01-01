@@ -8,7 +8,6 @@ import torch
 
 from bench.run import warmup
 from nanovllm import LLM, SamplingParams
-from nanovllm.engine.scheduler import Scheduler
 from nanovllm.utils.context import get_context, set_context
 
 
@@ -81,7 +80,7 @@ def main():
         nonlocal hits
         hits = 0
         rng = Random(seed)
-        engine.scheduler = Scheduler(runner.config)
+        engine.reset_scheduler(runner.config)
         engine.step_records.clear()
         rows = []
         def add(length):
