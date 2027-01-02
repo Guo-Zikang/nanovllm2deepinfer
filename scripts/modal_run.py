@@ -46,7 +46,11 @@ image = (
         "https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/"
         "flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp311-cp311-linux_x86_64.whl"
     )
-    .add_local_dir(".", REPO, ignore=["reference", ".git", "**/__pycache__", "out", ".venv"])
+    .apt_install("libxxhash-dev")
+    .pip_install("pybind11")
+    .add_local_dir(".", REPO, ignore=[
+        "reference", ".git", "**/__pycache__", "out", ".venv", "build", "_C*.so",
+    ])
 )
 
 app = modal.App("nanovllm2deepinfer", image=image)

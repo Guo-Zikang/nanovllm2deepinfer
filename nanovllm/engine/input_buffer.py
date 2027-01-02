@@ -122,6 +122,15 @@ class PackedDecodeBuffer:
             self.context_lens[tail] = 0
             self.temperatures[tail] = 1.0
 
+    def prepare_native(self, scheduler, graph_bs: int = 0):
+        """Fill the shared CPU storage in C++. Zero selects the compact eager layout."""
+        rows, width, nbytes = scheduler.prepare_decode(
+            self.buffer.np, graph_bs, self.max_blocks
+        )
+        self.prepare(rows, width)
+        if self.nbytes != nbytes:
+            raise RuntimeError("native decode layout mismatch")
+
     def prepare_capture(self, graph_bs: int):
         self.prepare(graph_bs, self.max_blocks)
         views = self.gpu_views()
@@ -175,4 +184,34 @@ class PackedDecodeBuffer:
             context_lens,
             temperatures,
             block_tables,
+        )
+
+
+class PackedVarlenBuffer:
+    """Native Prefill/Mixed input. One upload, then typed views into GPU storage."""
+
+    def __init__(self, max_tokens: int, max_seqs: int, max_blocks: int):
+        capacity = 20 * max_tokens + 8 * (max_seqs + 1) + 4 * max_seqs * (1 + max_blocks)
+        self.buffer = InputBuffer((capacity,), torch.uint8)
+
+    def prepare_native(self, scheduler, graphs):
+        n, bs, width, nbytes, max_q, max_k, history = scheduler.prepare_varlen(self.buffer.np)
+        table = 20 * n + 8 * (bs + 1) + 4 * bs
+        if table + 4 * bs * width != nbytes:
+            raise RuntimeError("native varlen layout mismatch")
+        raw = self.buffer.upload(nbytes)
+        q = 20 * n
+        k = q + 4 * (bs + 1)
+        temp = k + 4 * (bs + 1)
+        tables = None
+        if history or (graphs is not None and graphs.bucket(n, bs) is not None):
+            tables = raw[table:].view(torch.int32).view(bs, width)
+        return (
+            raw[:8*n].view(torch.int64),
+            raw[8*n:16*n].view(torch.int64),
+            raw[16*n:q].view(torch.int32),
+            raw[q:k].view(torch.int32),
+            raw[k:temp].view(torch.int32),
+            raw[temp:table].view(torch.float32),
+            tables, max_q, max_k,
         )

@@ -201,9 +201,7 @@ def measure(engine: LLM, requests: list[Request], args) -> dict:
     )
 
     # KV Cache 峰值占用
-    num_blocks = len(
-        engine.scheduler.block_manager.blocks
-    )
+    num_blocks = engine.model_runner.config.num_kvcache_blocks
 
     peak_kv_blocks = max(
         (
@@ -231,12 +229,11 @@ def measure(engine: LLM, requests: list[Request], args) -> dict:
             if complete
             else sum(len(s.preempted) for s in engine.step_records)
         ),
+        "scheduler_backend": engine.scheduler_backend,
         "scheduler_policy": engine.scheduler.scheduler_policy,
         "mixed_token_budget": engine.scheduler.mixed_token_budget,
         "enforce_eager": args.enforce_eager,
-        "num_kvcache_blocks": len(
-            engine.scheduler.block_manager.blocks
-        ),
+        "num_kvcache_blocks": num_blocks,
         "preemption_policy": engine.scheduler.preemption_policy,
         "stop_preempted_request": (
             engine.scheduler.stop_preempted_request
@@ -325,8 +322,7 @@ def main():
         default=None,
     )
     parser.add_argument("--gc-probe", action="store_true")
-
-
+    parser.add_argument("--scheduler-backend", choices=["python", "cpp"], default="python")
     args = parser.parse_args()
     if args.prefill_attempt_interval < 1 or not 0 < args.prefill_watermark <= 1:
         parser.error("Require interval >= 1 and 0 < watermark <= 1")
@@ -348,6 +344,7 @@ def main():
         prefill_attempt_interval=args.prefill_attempt_interval,
         prefill_watermark=args.prefill_watermark,
 
+        scheduler_backend=args.scheduler_backend,
         scheduler_policy=args.scheduler_policy,
         mixed_token_budget=args.mixed_token_budget,
         preemption_policy=args.preemption_policy,
@@ -355,6 +352,7 @@ def main():
         kv_blocks_override=args.kv_blocks_override,
     )
 
+    print(f"Scheduler backend: {args.scheduler_backend}")
     warmup(engine)
 
     report = measure(engine, requests, args)

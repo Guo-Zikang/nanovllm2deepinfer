@@ -10,6 +10,7 @@ from nanovllm.config import Config
 from nanovllm.sampling_params import SamplingParams
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.scheduler import Scheduler
+from nanovllm.engine.cpp_scheduler import CppScheduler
 from nanovllm.engine.model_runner import ModelRunner
 from nanovllm.engine.stats import StepRecord, RequestRecord
 
@@ -74,6 +75,11 @@ class LLMEngine:
 
     def reset_scheduler(self, config: Config):
         """Replace the scheduler and rebind its metadata release callback together."""
+        self.scheduler_backend = getattr(config, "scheduler_backend", "python")
+        if self.scheduler_backend == "cpp":
+            self.scheduler = CppScheduler(config)
+            self.pre_sync_callback = None
+            return
         self.scheduler = Scheduler(
             config,
             metadata_mode=self.metadata_mode,
@@ -97,6 +103,9 @@ class LLMEngine:
                     *, arrival_time: float | None = None) -> int:
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
+        if isinstance(self.scheduler, CppScheduler):
+            arrival = perf_counter() if arrival_time is None else arrival_time
+            return self.scheduler.native.add(prompt, sampling_params, arrival)
         seq = Sequence(prompt, sampling_params)
         if arrival_time is not None:
             seq.arrival_time = arrival_time
@@ -104,6 +113,8 @@ class LLMEngine:
         return seq.seq_id
 
     def step(self):
+        if isinstance(self.scheduler, CppScheduler):
+            return self.scheduler.step(self)
         mode = getattr(self, "metadata_mode", "direct")
 
         if mode != "double_pool":

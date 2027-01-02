@@ -16,6 +16,7 @@ from nanovllm.utils.loader import load_model
 from nanovllm.engine.input_buffer import (
     InputBuffer,
     PackedDecodeBuffer,
+    PackedVarlenBuffer,
 )
 from nanovllm.engine.metadata import SequenceMetadata
 
@@ -218,7 +219,7 @@ class ModelRunner:
             (max_seqs * max_blocks,), torch.int32
         )
         self.use_packed_decode = (
-            os.getenv("PACKED_DECODE", "0") == "1"
+            (os.getenv("PACKED_DECODE", "0") == "1" or getattr(config, "scheduler_backend", "python") == "cpp")
             and self.world_size == 1
         )
 
@@ -278,6 +279,19 @@ class ModelRunner:
         return buf.upload(num_elements).view(
             bs, max_len
         )
+
+    def prepare_native_varlen(self, scheduler):
+        if not hasattr(self, "native_varlen_buf"):
+            cfg = self.config
+            self.native_varlen_buf = PackedVarlenBuffer(
+                cfg.max_num_batched_tokens, cfg.max_num_seqs,
+                (cfg.max_model_len + self.block_size - 1) // self.block_size,
+            )
+        ids, pos, slots, q, k, temperatures, tables, max_q, max_k = (
+            self.native_varlen_buf.prepare_native(scheduler, self.varlen_graphs)
+        )
+        set_context(True, q, k, max_q, max_k, slots, None, tables)
+        return ids, pos, temperatures
 
     def prepare_prefill(self, seqs: list[Sequence]):
         input_ids = []
@@ -427,14 +441,10 @@ class ModelRunner:
 
                 buf.block_tables[i, :len(table)] = table
 
-        (
-            input_ids,
-            positions,
-            slot_mapping,
-            context_lens,
-            temperatures,
-            block_tables,
-        ) = buf.upload()
+        return self._upload_decode(buf, bs)
+
+    def _upload_decode(self, buf, bs):
+        input_ids, positions, slot_mapping, context_lens, temperatures, block_tables = buf.upload()
 
         set_context(
             False,
@@ -536,8 +546,21 @@ class ModelRunner:
                 else None
             )
 
-        t1 = perf_counter()
+        return self._execute(t0, input_ids, positions, temperatures, use_varlen, pre_sync_callback)
 
+    def run_native(self, scheduler, bs, use_varlen):
+        t0 = perf_counter()
+        if use_varlen:
+            inputs = self.prepare_native_varlen(scheduler)
+        else:
+            rows = self._decode_bucket(bs) if self.graph_direct_input and bs <= self.graph_bs[-1] else 0
+            buf = self.packed_decode_buf
+            buf.prepare_native(scheduler, rows)
+            inputs = self._upload_decode(buf, bs)
+        return self._execute(t0, *inputs, use_varlen, None)
+
+    def _execute(self, t0, input_ids, positions, temperatures, use_varlen, pre_sync_callback):
+        t1 = perf_counter()
         self.forward_start.record()
         logits = self.run_model(input_ids, positions, use_varlen)
         self.forward_end.record()

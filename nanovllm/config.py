@@ -32,7 +32,22 @@ class Config:
     # 固定可用于调度的 KV Block 数量
     kv_blocks_override: int | None = None
 
+    scheduler_backend: str = "python"
+
     def __post_init__(self):
+        if self.scheduler_backend not in {"python", "cpp"}:
+            raise ValueError("scheduler_backend must be python or cpp")
+        if self.scheduler_backend == "cpp":
+            if self.tensor_parallel_size != 1 or self.dynamic_budget or self.latency_profile or self.deadline_aware:
+                raise ValueError("C++ scheduling requires TP=1 and fixed budget")
+            if os.getenv("METADATA_MODE", "direct") != "direct":
+                raise ValueError("C++ scheduling requires METADATA_MODE=direct")
+            try:
+                import _C
+                if not hasattr(_C.Scheduler, "schedule_report"):
+                    raise ImportError("outdated scheduler")
+            except ImportError as exc:
+                raise ImportError("Build the C++ backend with bash scripts/build_scheduler.sh") from exc
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
